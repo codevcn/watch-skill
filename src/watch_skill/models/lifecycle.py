@@ -339,6 +339,61 @@ class ModelRegistry:
             return sorted(self._models)
 
 
+class CacheIdleTracker:
+    """Thread-safe idle tracking and eviction for process-level model dicts."""
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self._last_used: dict[str, float] = {}
+        self._active = 0
+
+    def touch(self, key: str, now: float | None = None) -> None:
+        stamp = time.monotonic() if now is None else now
+        with self.lock:
+            self._last_used[key] = stamp
+
+    def begin_use(self, key: str, now: float | None = None) -> None:
+        stamp = time.monotonic() if now is None else now
+        with self.lock:
+            self._active += 1
+            self._last_used[key] = stamp
+
+    def end_use(self, key: str, now: float | None = None) -> None:
+        stamp = time.monotonic() if now is None else now
+        with self.lock:
+            self._active = max(0, self._active - 1)
+            self._last_used[key] = stamp
+
+    def clear(self) -> None:
+        with self.lock:
+            self._last_used.clear()
+            self._active = 0
+
+    def release_idle(
+        self, cache: dict[str, Any], idle_seconds: float, now: float | None = None
+    ) -> int:
+        """Pop cache entries idle for at least ``idle_seconds`` when unused."""
+        if idle_seconds < 0:
+            return 0
+        stamp = time.monotonic() if now is None else now
+        released = 0
+        with self.lock:
+            if self._active > 0 or not cache:
+                return 0
+            for key in list(cache):
+                last = self._last_used.get(key)
+                if last is None:
+                    self._last_used[key] = stamp
+                    continue
+                if stamp - last >= idle_seconds:
+                    cache.pop(key, None)
+                    self._last_used.pop(key, None)
+                    released += 1
+        if released:
+            gc.collect()
+        return released
+
+
 _registry = ModelRegistry()
 
 

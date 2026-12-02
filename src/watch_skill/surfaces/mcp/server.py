@@ -6,6 +6,9 @@ images per response — retrieval is designed to make more unnecessary.
 from __future__ import annotations
 
 import json
+import os
+import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -1113,24 +1116,78 @@ def workspace_delta(session: str, after_seq: int = 0) -> str:
 def _warm_native_imports() -> None:
     """Import the native-extension stack on the main thread, before serving.
 
-    Delegates to the shared implementation. It lived here first, because the
-    deadlock was found here first; it moved because the Bridge has the same
-    threaded shape and did not have it, and a second copy is a second place to
-    forget.
+    Delegates to the shared implementation. When ``mcp_preload_embeddings`` is
+    False (the default), only C extensions are imported to prevent worker-thread
+    deadlocks; ONNX weights load on demand instead of pinning ~525 MB while idle.
     """
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     from watch_skill.index.embeddings import warm_native_imports
 
-    warm_native_imports()
+    warm_native_imports(preload_weights=get_settings().mcp_preload_embeddings)
+
+
+def _sweep_idle_caches(idle_seconds: float) -> int:
+    """Release idle embedding models, OCR engines, and registry instances."""
+    released = 0
+    # Release ModelRegistry wrappers first so they drop any shared instance
+    # references before the underlying dict caches sweep and collect garbage.
+    lifecycle_mod = sys.modules.get("watch_skill.models.lifecycle")
+    if lifecycle_mod is not None:
+        released += len(lifecycle_mod.get_registry().sweep_idle())
+    emb_mod = sys.modules.get("watch_skill.index.embeddings")
+    if emb_mod is not None:
+        released += emb_mod.release_models_if_idle(idle_seconds)
+    ocr_mod = sys.modules.get("watch_skill.perceive.ocr")
+    if ocr_mod is not None:
+        released += ocr_mod.release_engines_if_idle(idle_seconds)
+    return released
+
+
+def _start_idle_reaper(idle_seconds: float | None = None):
+    """Run a lightweight periodic reaper that reclaims model RAM when idle."""
+    timeout = (
+        get_settings().model_idle_unload_seconds
+        if idle_seconds is None
+        else idle_seconds
+    )
+    if timeout <= 0:
+        return lambda: None
+    interval = max(0.05, min(30.0, timeout / 4.0))
+    stop_event = threading.Event()
+
+    def _reap_loop() -> None:
+        while not stop_event.wait(interval):
+            try:
+                _sweep_idle_caches(timeout)
+            except Exception:  # noqa: BLE001 - reaper must never bring down the server
+                pass
+
+    thread = threading.Thread(
+        target=_reap_loop,
+        name="ws-mcp-idle-reaper",
+        daemon=True,
+    )
+    thread.start()
+
+    def _stop() -> None:
+        stop_event.set()
+        thread.join(timeout=2.0)
+
+    return _stop
 
 
 def main(http: bool = False, host: str = "127.0.0.1", port: int = 8747) -> None:
     """Entry point used by `watch-skill serve`."""
     prepend_bin_dir_to_path()
     _warm_native_imports()
-    if http:
-        mcp.run(transport="http", host=host, port=port)
-    else:
-        mcp.run()
+    stop_reaper = _start_idle_reaper()
+    try:
+        if http:
+            mcp.run(transport="http", host=host, port=port)
+        else:
+            mcp.run()
+    finally:
+        stop_reaper()
 
 
 if __name__ == "__main__":

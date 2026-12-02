@@ -12,14 +12,16 @@ rendered-ground-truth benchmark on real images — see docs/DECISIONS.md.
 """
 from __future__ import annotations
 
-import threading
+import gc
 from pathlib import Path
 
 from watch_skill.config import get_settings
 from watch_skill.errors import PerceptionError
+from watch_skill.models.lifecycle import CacheIdleTracker
 from watch_skill.perceive.types import OcrBlock
 
 _engines: dict[str, object] = {}
+_tracker = CacheIdleTracker()
 
 # ISO 639-1 code → script model key. Languages sharing a script map to the
 # same model. Everything absent (en, zh, ja, es, fr, de, …) reads correctly
@@ -76,7 +78,7 @@ def _script_params(script: str) -> dict:
     return table[script]
 
 
-_engine_lock = threading.Lock()
+_engine_lock = _tracker.lock
 
 
 def _get_engine(lang: str = "default"):
@@ -87,12 +89,13 @@ def _get_engine(lang: str = "default"):
     detector threads both miss the cache and both pay. Double-checked inside
     the lock so the fast path stays a dict lookup.
     """
-    if lang in _engines:
-        return _engines[lang]
     with _engine_lock:
         if lang in _engines:
+            _tracker.touch(lang)
             return _engines[lang]
-        return _build_engine(lang)
+        engine = _build_engine(lang)
+        _tracker.touch(lang)
+        return engine
 
 
 def _build_engine(lang: str):
@@ -146,8 +149,13 @@ def ocr_frame(
         return ocr_frame_tesseract(image_path, lang or "en", min_confidence)
     if backend == "surya":
         return ocr_frame_surya(image_path, min_confidence)
-    engine = _get_engine(resolve_ocr_lang(lang))
-    result = engine(str(image_path))
+    resolved_lang = resolve_ocr_lang(lang)
+    engine = _get_engine(resolved_lang)
+    _tracker.begin_use(resolved_lang)
+    try:
+        result = engine(str(image_path))
+    finally:
+        _tracker.end_use(resolved_lang)
     if result is None or not getattr(result, "txts", None):
         return []
     blocks: list[OcrBlock] = []
@@ -181,4 +189,12 @@ def release_engines() -> int:
     with _engine_lock:
         count = len(_engines)
         _engines.clear()
+        _tracker.clear()
+    if count:
+        gc.collect()
     return count
+
+
+def release_engines_if_idle(idle_seconds: float, now: float | None = None) -> int:
+    """Release cached OCR engines unused for at least ``idle_seconds``."""
+    return _tracker.release_idle(_engines, idle_seconds, now=now)

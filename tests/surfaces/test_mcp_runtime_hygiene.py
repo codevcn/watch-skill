@@ -159,3 +159,76 @@ def test_detached_stdin_child_cannot_read_the_parent_stream() -> None:
     )
     assert result.returncode == 0
     assert result.stdout == "''", "a detached child must read EOF immediately"
+
+
+def test_mcp_serve_defers_model_weights_and_reaps_idle_caches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default MCP startup avoids loading ONNX weights eagerly (~525 MB saved)
+    and runs a periodic idle reaper that exits cleanly when serving ends."""
+    import sys
+    import time
+
+    from watch_skill.config import Settings
+    from watch_skill.index import embeddings
+    from watch_skill.perceive import ocr
+    from watch_skill.surfaces.mcp import server
+
+    embeddings.release_models()
+    ocr.release_engines()
+
+    constructed: list[str] = []
+
+    class _TrapTextEmbedding:
+        def __init__(self, model_name: str, **kwargs):
+            constructed.append(model_name)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "fastembed",
+        type("M", (), {"TextEmbedding": _TrapTextEmbedding})(),
+    )
+    monkeypatch.setattr(
+        server,
+        "get_settings",
+        lambda: Settings(
+            mcp_preload_embeddings=False,
+            model_idle_unload_seconds=0.05,
+        ),
+    )
+
+    reaper_seen: list[bool] = []
+    evicted_before_exit: list[bool] = []
+
+    def fake_run(*args: object, **kwargs: object) -> None:
+        reaper_seen.append(
+            any(t.name == "ws-mcp-idle-reaper" and t.is_alive() for t in threading.enumerate())
+        )
+        # Seed aged cache entries and let the reaper sweep them while serving.
+        embeddings._models["probe"] = object()
+        embeddings._tracker.touch("probe", now=0.0)
+        ocr._engines["probe"] = object()
+        ocr._tracker.touch("probe", now=0.0)
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and (embeddings._models or ocr._engines):
+            time.sleep(0.05)
+        evicted_before_exit.append(not embeddings._models and not ocr._engines)
+
+    original_run = server.mcp.run
+    server.mcp.run = fake_run
+    try:
+        server.main()
+    finally:
+        server.mcp.run = original_run
+        embeddings.release_models()
+        ocr.release_engines()
+
+    assert constructed == [], (
+        f"MCP startup preloaded ONNX weights eagerly: {constructed}"
+    )
+    assert reaper_seen == [True]
+    assert evicted_before_exit == [True]
+    assert not any(
+        t.name == "ws-mcp-idle-reaper" and t.is_alive() for t in threading.enumerate()
+    ), "idle reaper thread outlived server.main()"

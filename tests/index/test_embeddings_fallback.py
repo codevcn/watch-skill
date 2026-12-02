@@ -74,3 +74,53 @@ def test_a_missing_dependency_still_reports_the_install_command(
     monkeypatch.setattr(builtins, "__import__", fake_import)
     assert embeddings.embed_texts(["hello"]) is None
     assert "uv sync --extra index" in capsys.readouterr().err
+
+
+def test_idle_eviction_protects_in_flight_embed_and_reloads_from_local_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    embeddings.release_models()
+    calls: list[dict[str, object]] = []
+    seen_inside_embed: list[int] = []
+
+    class _FakeVec:
+        def tolist(self) -> list[float]:
+            return [1.0, 0.0]
+
+    class _FakeTextEmbedding:
+        def __init__(self, model_name: str, **kwargs):
+            calls.append({"model_name": model_name, **kwargs})
+
+        def embed(self, texts: list[str]):
+            seen_inside_embed.append(
+                embeddings.release_models_if_idle(0.0, now=999999.0)
+            )
+            return [_FakeVec() for _ in texts]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "fastembed",
+        type("M", (), {"TextEmbedding": _FakeTextEmbedding})(),
+    )
+
+    try:
+        out = embeddings.embed_texts(["hello"], model_name="BAAI/bge-small-en-v1.5")
+        assert out == [[1.0, 0.0]]
+        assert seen_inside_embed == [0], "model was evicted while embed() was active"
+        assert calls[0]["local_files_only"] is False
+
+        # Not yet idle -> stays loaded; once past idle window -> drops from _models.
+        embeddings._tracker.touch("BAAI/bge-small-en-v1.5", now=100.0)
+        assert embeddings.release_models_if_idle(60.0, now=159.0) == 0
+        assert "BAAI/bge-small-en-v1.5" in embeddings._models
+
+        assert embeddings.release_models_if_idle(60.0, now=161.0) == 1
+        assert embeddings._models == {}
+
+        # Next use after idle eviction uses the warm local cache without re-validating online.
+        assert embeddings.embed_texts(["again"], model_name="BAAI/bge-small-en-v1.5") == [[1.0, 0.0]]
+        assert calls[1]["local_files_only"] is True
+    finally:
+        embeddings.release_models()

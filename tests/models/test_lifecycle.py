@@ -238,3 +238,25 @@ def test_builtin_registration_does_not_load_anything() -> None:
     for name in registry.registered():
         assert registry.status(name).state is ModelState.UNLOADED
     lifecycle_reset_for_tests()
+
+
+def test_cache_idle_tracker_evicts_aged_entries_and_protects_in_flight() -> None:
+    from watch_skill.models.lifecycle import CacheIdleTracker
+
+    tracker = CacheIdleTracker()
+    cache = {"a": object(), "b": object(), "direct": object()}
+    tracker.touch("a", now=100.0)
+    tracker.begin_use("b", now=100.0)
+
+    # Active call in flight must block eviction even when aged past idle_seconds.
+    assert tracker.release_idle(cache, idle_seconds=30.0, now=200.0) == 0
+    assert set(cache) == {"a", "b", "direct"}
+
+    tracker.end_use("b", now=200.0)
+    # First sweep stamps direct entries inserted outside touch() and evicts only 'a'.
+    assert tracker.release_idle(cache, idle_seconds=30.0, now=210.0) == 1
+    assert set(cache) == {"b", "direct"}
+
+    # Once idle window elapses for both 'b' and 'direct', both are evicted.
+    assert tracker.release_idle(cache, idle_seconds=30.0, now=250.0) == 2
+    assert cache == {}

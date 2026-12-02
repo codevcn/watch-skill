@@ -356,6 +356,18 @@ class Settings(BaseSettings):
     api_bearer_token: SecretStr | None = Field(
         default=None, description="Bearer token for the REST API. None = local only."
     )
+    mcp_preload_embeddings: bool = Field(
+        default=False,
+        description="Eagerly load ONNX embedding weights on MCP server startup. "
+        "False keeps idle RAM (~80-130 MB) by pre-importing native modules only "
+        "and loading weights on first use.",
+    )
+    model_idle_unload_seconds: float = Field(
+        default=300.0,
+        ge=0.0,
+        description="Seconds of inactivity before the MCP server releases "
+        "cached embedding and OCR models to reclaim RAM (0 disables).",
+    )
 
     # --- derived paths ------------------------------------------------------
     @property

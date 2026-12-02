@@ -10,12 +10,55 @@ FTS5 keyword search only — hybrid retrieval just loses its vector half.
 """
 from __future__ import annotations
 
+import gc
+import os
 import struct
 import sys
+import threading
+
+from watch_skill.models.lifecycle import CacheIdleTracker
 
 MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 _models: dict[str, object] = {}
 _unavailable = False
+_locally_cached: set[str] = set()
+_tracker = CacheIdleTracker()
+_warmup_state = threading.local()
+
+
+def _import_native_stack() -> bool:
+    """Import native embedding dependencies on the calling thread once."""
+    global _unavailable
+    # OpenBLAS pre-allocates 32 MB buffers per worker thread at numpy import;
+    # clamping to 1 avoids ~224 MB of idle commit on 8-core hosts.
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    with _tracker.lock:
+        if _unavailable:
+            return False
+        try:
+            import fastembed  # noqa: F401, PLC0415
+            import huggingface_hub  # noqa: F401, PLC0415
+            import numpy  # noqa: F401, PLC0415
+            import onnxruntime  # noqa: F401, PLC0415
+            import tokenizers  # noqa: F401, PLC0415
+        except ImportError:
+            _unavailable = True
+            print(
+                "[watch-skill] fastembed not installed — keyword-only search "
+                '(install with `pip install "watch-skill[index]"`, or `uv sync --extra '
+                'index` from a checkout)',
+                file=sys.stderr,
+            )
+            return False
+        except Exception as exc:  # noqa: BLE001
+            _unavailable = True
+            print(
+                f"[watch-skill] embedding stack unavailable ({type(exc).__name__}: "
+                f"{exc}) — falling back to keyword-only search",
+                file=sys.stderr,
+            )
+            return False
+        return True
 
 
 def _get_model(name: str):
@@ -31,49 +74,66 @@ def _get_model(name: str):
     except Exception:
         pass
 
-    if name in _models or _unavailable:
-        return _models.get(name)
-    try:
-        import warnings  # noqa: PLC0415
+    with _tracker.lock:
+        if name in _models or _unavailable:
+            existing = _models.get(name)
+            if existing is not None:
+                _tracker.touch(name)
+            return existing
+        use_local_cache = local_only or (name in _locally_cached)
+        try:
+            import warnings  # noqa: PLC0415
 
-        from fastembed import TextEmbedding  # noqa: PLC0415
+            os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+            from fastembed import TextEmbedding  # noqa: PLC0415
 
-        cache_dir = str(settings.data_dir / "models" / "fastembed")
-        with warnings.catch_warnings():
-            # informational pooling-change notice; the multilingual bench in
-            # docs/DECISIONS.md was measured on the current (mean) pooling
-            warnings.filterwarnings("ignore", message=".*mean pooling.*")
-            _models[name] = TextEmbedding(
-                model_name=name,
-                cache_dir=cache_dir,
-                local_files_only=local_only,
-            )
-    except ImportError:
-        _unavailable = True
-        print(
-            "[watch-skill] fastembed not installed — keyword-only search "
-            '(install with `pip install "watch-skill[index]"`, or `uv sync --extra '
-            'index` from a checkout)',
-            file=sys.stderr,
-        )
-    except Exception as exc:  # noqa: BLE001
-        # Installed but unloadable: out of memory, a truncated model cache, a
-        # runtime the CPU cannot use, or offline mode without a local cache.
-        # Semantic search is a ranking improvement, not a precondition for
-        # retrieval, so degrade to keyword-only rather than taking every query
-        # down with it. Announced once, on stderr, because silently worse
-        # results are their own bug.
-        if not local_only:
+            cache_dir = str(settings.data_dir / "models" / "fastembed")
+            with warnings.catch_warnings():
+                # informational pooling-change notice; the multilingual bench in
+                # docs/DECISIONS.md was measured on the current (mean) pooling
+                warnings.filterwarnings("ignore", message=".*mean pooling.*")
+                try:
+                    _models[name] = TextEmbedding(
+                        model_name=name,
+                        cache_dir=cache_dir,
+                        local_files_only=use_local_cache,
+                    )
+                except Exception:
+                    if not use_local_cache or local_only:
+                        raise
+                    _models[name] = TextEmbedding(
+                        model_name=name,
+                        cache_dir=cache_dir,
+                        local_files_only=False,
+                    )
+                _tracker.touch(name)
+                _locally_cached.add(name)
+        except ImportError:
             _unavailable = True
-        print(
-            f"[watch-skill] embedding model unavailable ({type(exc).__name__}: "
-            f"{exc}) — falling back to keyword-only search",
-            file=sys.stderr,
-        )
-    return _models.get(name)
+            print(
+                "[watch-skill] fastembed not installed — keyword-only search "
+                '(install with `pip install "watch-skill[index]"`, or `uv sync --extra '
+                'index` from a checkout)',
+                file=sys.stderr,
+            )
+        except Exception as exc:  # noqa: BLE001
+            # Installed but unloadable: out of memory, a truncated model cache, a
+            # runtime the CPU cannot use, or offline mode without a local cache.
+            # Semantic search is a ranking improvement, not a precondition for
+            # retrieval, so degrade to keyword-only rather than taking every query
+            # down with it. Announced once, on stderr, because silently worse
+            # results are their own bug.
+            if not local_only:
+                _unavailable = True
+            print(
+                f"[watch-skill] embedding model unavailable ({type(exc).__name__}: "
+                f"{exc}) — falling back to keyword-only search",
+                file=sys.stderr,
+            )
+        return _models.get(name)
 
 
-def warm_native_imports() -> None:
+def warm_native_imports(*, preload_weights: bool = True) -> None:
     """Import the native-extension stack on the calling thread, before serving.
 
     Both servers in this project answer requests on worker threads: FastMCP
@@ -89,15 +149,16 @@ def warm_native_imports() -> None:
     not embed stayed instant throughout, so the engine looked healthy and the
     one tool an agent reaches for to find a source hung forever.
 
-    The MCP server has had this call since the deadlock was first found there.
-    The Bridge did not, which is the whole of the defect: two servers with the
-    same shape and one of them warmed. It lives here now so a third cannot be
-    written without it.
+    When ``preload_weights`` is False, native C extensions are imported on the
+    calling thread to prevent worker deadlocks, while ONNX model weights load
+    lazily on first search/index call so idle servers stay small in RAM.
 
     Best-effort by design: :func:`warm_up` degrades to keyword-only search on a
     box where fastembed is missing or unloadable, and serving must start either
     way.
     """
+    prev_preload = getattr(_warmup_state, "preload_weights", True)
+    _warmup_state.preload_weights = preload_weights
     try:
         from watch_skill.index.db import connect, get_meta  # noqa: PLC0415
 
@@ -115,23 +176,20 @@ def warm_native_imports() -> None:
             warm_up(recorded)
     except Exception as exc:  # noqa: BLE001 - never block serving on a warmup
         print(f"[watch-skill] embedding warmup skipped ({exc})", file=sys.stderr)
+    finally:
+        _warmup_state.preload_weights = prev_preload
 
 
 def warm_up(model_name: str | None = None) -> bool:
     """Load the embedding stack on the CALLING thread. Returns availability.
 
-    Import this chain — fastembed, then numpy's and onnxruntime's native
-    extensions — on a long-lived server's main thread, before any request can
-    reach it. Every call site is otherwise lazy, so in the stdio MCP server the
-    first import lands inside a FastMCP worker thread, where loading the numpy
-    C extension deadlocks: the thread parks in ``create_module`` and never
-    returns. Two consecutive faulthandler dumps 35s apart showed the identical
-    frame, and the tools that need vectors (``search_videos``, ``ask_video``)
-    hung forever while ``list_videos``, which never embeds, stayed instant.
-
-    Warming costs a few seconds of startup once and is best-effort: a box
-    without fastembed degrades to keyword-only search exactly as before.
+    Always imports native extensions (fastembed, numpy, onnxruntime, tokenizers)
+    on the calling thread so worker threads never trigger the numpy
+    ``create_module`` deadlock. Preloads ONNX model weights unless called inside
+    ``warm_native_imports(preload_weights=False)``.
     """
+    if not getattr(_warmup_state, "preload_weights", True):
+        return _import_native_stack()
     return _get_model(model_name or MODEL_NAME) is not None
 
 
@@ -142,10 +200,15 @@ def embed_texts(texts: list[str], model_name: str | None = None) -> list[list[fl
     the model recorded in the index meta so stored vectors and query vectors
     always come from the same model.
     """
-    model = _get_model(model_name or MODEL_NAME)
+    name = model_name or MODEL_NAME
+    model = _get_model(name)
     if model is None or not texts:
         return None if model is None else []
-    return [vec.tolist() for vec in model.embed(texts)]
+    _tracker.begin_use(name)
+    try:
+        return [vec.tolist() for vec in model.embed(texts)]
+    finally:
+        _tracker.end_use(name)
 
 
 def pack_vector(vector: list[float]) -> bytes:
@@ -195,7 +258,17 @@ def release_models() -> int:
     but inherited accidentally between tests.
     """
     global _unavailable
-    count = len(_models)
-    _models.clear()
-    _unavailable = False
+    with _tracker.lock:
+        count = len(_models)
+        _models.clear()
+        _locally_cached.clear()
+        _tracker.clear()
+        _unavailable = False
+    if count:
+        gc.collect()
     return count
+
+
+def release_models_if_idle(idle_seconds: float, now: float | None = None) -> int:
+    """Release cached embedding models unused for at least ``idle_seconds``."""
+    return _tracker.release_idle(_models, idle_seconds, now=now)
