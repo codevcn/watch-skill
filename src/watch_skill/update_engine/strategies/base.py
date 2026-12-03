@@ -4,6 +4,7 @@ from __future__ import annotations
 import abc
 import ssl
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 from watch_skill.errors import UpdateError
@@ -40,11 +41,21 @@ class UpdateStrategy(abc.ABC):
         raise NotImplementedError
 
     @abc.abstractmethod
-    def apply(self, plan: UpdatePlan, dry_run: bool = False) -> UpdateResult:
+    def apply(
+        self,
+        plan: UpdatePlan,
+        dry_run: bool = False,
+        progress: Callable[[str], None] | None = None,
+    ) -> UpdateResult:
         """Execute the planned update (or simulate if dry_run=True)."""
         raise NotImplementedError
 
-    def download_and_verify(self, asset: UpdateAsset, target_path: Path) -> Path:
+    def download_and_verify(
+        self,
+        asset: UpdateAsset,
+        target_path: Path,
+        progress: Callable[[str], None] | None = None,
+    ) -> Path:
         """Download asset to target_path (.part staging) and verify against expected SHA-256."""
         guard_egress(Channel.SOURCE)
         if not asset.expected_sha256:
@@ -66,8 +77,33 @@ class UpdateStrategy(abc.ABC):
                 urllib.request.urlopen(req, context=_get_ssl_context(), timeout=60.0) as resp,
                 open(part_path, "wb") as out,
             ):
+                header_len = resp.headers.get("Content-Length") if resp.headers else None
+                total_bytes = int(header_len) if header_len and header_len.isdigit() else asset.size
+                if progress:
+                    size_hint = f" ({total_bytes / 1_048_576:.1f} MB)" if total_bytes > 0 else ""
+                    progress(f"Downloading {asset.name}{size_hint}...")
+                downloaded = 0
+                next_pct = 20
+                next_mb_mark = 25
                 while chunk := resp.read(65536):
                     out.write(chunk)
+                    downloaded += len(chunk)
+                    if not progress:
+                        continue
+                    if total_bytes > 0:
+                        pct = int(downloaded * 100 / total_bytes)
+                        if pct >= next_pct and next_pct <= 100:
+                            progress(
+                                f"Downloading {asset.name}: {min(pct, 100)}% "
+                                f"({downloaded / 1_048_576:.1f} / {total_bytes / 1_048_576:.1f} MB)"
+                            )
+                            while next_pct <= pct:
+                                next_pct += 20
+                    else:
+                        done_mb = downloaded // 1_048_576
+                        if done_mb >= next_mb_mark:
+                            progress(f"Downloading {asset.name}: {downloaded / 1_048_576:.1f} MB...")
+                            next_mb_mark += 25
         except Exception as exc:
             part_path.unlink(missing_ok=True)
             raise UpdateError(
@@ -76,6 +112,8 @@ class UpdateStrategy(abc.ABC):
                 fix="Check your network connection and retry the update.",
             ) from exc
 
+        if progress:
+            progress(f"Verifying SHA-256 checksum for {asset.name}...")
         if not verify_file_sha256(part_path, asset.expected_sha256):
             part_path.unlink(missing_ok=True)
             raise UpdateError(
@@ -85,4 +123,6 @@ class UpdateStrategy(abc.ABC):
             )
 
         part_path.replace(target_path)
+        if progress:
+            progress(f"Checksum verified for {asset.name} (SHA-256 ok).")
         return target_path

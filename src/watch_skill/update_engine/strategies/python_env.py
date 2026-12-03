@@ -1,6 +1,8 @@
 """Update strategy handling Python packaging environments (pip, pipx, uv, editable)."""
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from watch_skill.errors import UpdateError
 from watch_skill.update_check import is_newer_version
 from watch_skill.update_engine.models import (
@@ -28,7 +30,12 @@ class PythonEnvStrategy(UpdateStrategy):
             update_available=update_available or force,
         )
 
-    def apply(self, plan: UpdatePlan, dry_run: bool = False) -> UpdateResult:
+    def apply(
+        self,
+        plan: UpdatePlan,
+        dry_run: bool = False,
+        progress: Callable[[str], None] | None = None,
+    ) -> UpdateResult:
         if self.info.kind == InstallKind.EDITABLE_SOURCE:
             raise UpdateError(
                 "This installation is running from an editable source checkout.",

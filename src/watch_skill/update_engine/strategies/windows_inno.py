@@ -5,6 +5,7 @@ import os
 import subprocess
 import tempfile
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from watch_skill.errors import UpdateError
@@ -52,7 +53,12 @@ class WindowsInnoStrategy(UpdateStrategy):
             update_available=True,
         )
 
-    def apply(self, plan: UpdatePlan, dry_run: bool = False) -> UpdateResult:
+    def apply(
+        self,
+        plan: UpdatePlan,
+        dry_run: bool = False,
+        progress: Callable[[str], None] | None = None,
+    ) -> UpdateResult:
         if not plan.target_asset:
             raise UpdateError(
                 "Cannot apply update plan without target asset.",
@@ -77,7 +83,10 @@ class WindowsInnoStrategy(UpdateStrategy):
         installer_path = temp_dir / self.ASSET_NAME
 
         # 1. Download and verify SHA-256
-        self.download_and_verify(plan.target_asset, installer_path)
+        if progress is not None:
+            self.download_and_verify(plan.target_asset, installer_path, progress=progress)
+        else:
+            self.download_and_verify(plan.target_asset, installer_path)
 
         # 2. Prepare log file and args
         log_dir = Path.home() / ".watch-skill"
@@ -93,6 +102,9 @@ class WindowsInnoStrategy(UpdateStrategy):
             "/NORESTARTAPPLICATIONS",
             f"/LOG={log_file}",
         ]
+
+        if progress:
+            progress(f"Launching Windows installer (log: {log_file})...")
 
         # 3. Spawn detached process
         flags = 0
@@ -126,6 +138,7 @@ class WindowsInnoStrategy(UpdateStrategy):
             verification={
                 "sha256": "verified",
                 "expected": plan.target_asset.expected_sha256,
+                "log_file": str(log_file),
             },
             transaction_id=tx_id,
             message=(

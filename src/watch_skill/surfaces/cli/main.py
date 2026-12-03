@@ -7,12 +7,9 @@ pipe cleanly. `--json` flags emit machine-readable output.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
-
-import typer
-from rich.console import Console
-from rich.markup import escape
 
 # Pin the output encoding to UTF-8.
 #
@@ -31,6 +28,26 @@ for _stream in (sys.stdout, sys.stderr):
             _stream.reconfigure(encoding="utf-8", errors="replace")
         except (ValueError, OSError):  # detached or already-wrapped stream
             _stream.reconfigure(errors="replace")
+
+# Fast path for `watch-skill serve`: run the stdlib-only lazy stdio proxy
+# before importing typer/rich/fastmcp so an idle IDE server keeps minimal RAM.
+if (
+    __name__ == "__main__"
+    and sys.argv[1:] == ["serve"]
+    and os.environ.get("WATCHSKILL_MCP_DIRECT") != "1"
+):
+    import multiprocessing
+
+    multiprocessing.freeze_support()
+    from watch_skill.surfaces.mcp.proxy import run_stdio_proxy_if_enabled
+
+    _proxy_handled, _proxy_code = run_stdio_proxy_if_enabled()
+    if _proxy_handled:
+        raise SystemExit(_proxy_code)
+
+import typer  # noqa: E402
+from rich.console import Console  # noqa: E402
+from rich.markup import escape  # noqa: E402
 
 app = typer.Typer(
     name="watch-skill",
@@ -292,8 +309,26 @@ def serve(
     http: bool = typer.Option(False, "--http", help="Streamable HTTP instead of stdio."),
     host: str = typer.Option("127.0.0.1", "--host"),
     port: int = typer.Option(8747, "--port"),
+    direct: bool = typer.Option(
+        False,
+        "--direct",
+        hidden=True,
+        help="Bypass the lazy stdio proxy and run FastMCP directly.",
+    ),
 ) -> None:
     """Run the MCP server (stdio default; --http for streamable HTTP)."""
+    if (
+        not http
+        and not direct
+        and os.environ.get("WATCHSKILL_MCP_DIRECT") != "1"
+    ):
+        from watch_skill.surfaces.mcp.proxy import run_stdio_proxy_if_enabled
+
+        handled, exit_code = run_stdio_proxy_if_enabled()
+        if handled:
+            if exit_code:
+                raise typer.Exit(code=exit_code)
+            return
     from watch_skill.surfaces.mcp.server import main as mcp_main
 
     mcp_main(http=http, host=host, port=port)
@@ -2254,8 +2289,22 @@ def update_cmd(
         _console.print(f"[red]error:[/red] {err.message}")
         raise typer.Exit(code=1) from None
 
+    progress_cb = (
+        None
+        if json_output
+        else lambda msg: _console.print(f"[cyan]•[/cyan] {_plain(msg)}")
+    )
+
     try:
-        result = run_update(check_only=check, dry_run=dry_run, force=force)
+        if progress_cb is not None:
+            result = run_update(
+                check_only=check,
+                dry_run=dry_run,
+                force=force,
+                progress=progress_cb,
+            )
+        else:
+            result = run_update(check_only=check, dry_run=dry_run, force=force)
     except WatchSkillError as exc:
         if json_output:
             payload = {
@@ -2306,10 +2355,17 @@ def update_cmd(
     elif result.status.value == "dry_run":
         _console.print(f"[blue]ℹ[/blue] Dry run completed: target version {result.target_version} (strategy: {result.strategy}).")
     elif result.status.value == "handoff_started":
-        _console.print("[green]✓[/green] Update downloaded and verified (SHA-256 ok). Handing off to installer...")
         _console.print(
-            "[cyan]ℹ[/cyan] Any running MCP server (`watch-skill serve`) will be closed during upgrade; "
-            "reload your IDE MCP server once complete."
+            f"[green]✓[/green] Installer started for v{_plain(result.target_version)} "
+            "(SHA-256 verified). Installing in background..."
+        )
+        log_file = (result.verification or {}).get("log_file")
+        if log_file:
+            _console.print(f"[dim]Installer log:[/dim] {_plain(log_file)}")
+        _console.print(
+            "[cyan]ℹ[/cyan] Wait ~10–20s for setup to finish, then run "
+            "`watch-skill --version` to confirm. Close your IDE if it auto-restarts "
+            "the MCP server and locks `watch-skill.exe`."
         )
     elif result.status.value == "updated":
         _console.print(f"[green]✓[/green] Successfully updated to version {result.target_version}.")

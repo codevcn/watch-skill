@@ -181,8 +181,10 @@ pass `--cheap-model` / `--strong-model` rather than waiting for a release.
 | Variable | Type | Default | Effect |
 |---|---|---|---|
 | `WATCHSKILL_RESPONSE_FRAME_CAP` | int | `12` | Max image blocks per MCP or REST response (frames beyond the cap are evenly sampled, first and last kept). |
-| `WATCHSKILL_MCP_PRELOAD_EMBEDDINGS` | bool | `false` | Eagerly load ONNX embedding weights on `watch-skill serve` startup (~+525 MB RAM). Off by default so the MCP server stays light (~80–130 MB) by pre-importing native modules only and loading weights on first use. |
-| `WATCHSKILL_MODEL_IDLE_UNLOAD_SECONDS` | float | `300.0` | Seconds of inactivity before the MCP server drops cached embedding and OCR models to reclaim RAM (`0` disables idle eviction). |
+| `WATCHSKILL_MCP_PRELOAD_EMBEDDINGS` | bool | `false` | Eagerly load ONNX embedding weights on `watch-skill serve` startup (~+525 MB RAM). Off by default; also bypasses `WATCHSKILL_MCP_LAZY_WORKER` when set to `true`. |
+| `WATCHSKILL_MCP_LAZY_WORKER` | bool | `true` | Run a minimal stdlib stdio proxy in front of `watch-skill serve` so idle IDE connections stay at ~5–15 MB and only spawn the full MCP worker on actual tool/resource calls (`--direct` bypasses). |
+| `WATCHSKILL_MCP_WORKER_IDLE_SECONDS` | float | `300.0` | Seconds of inactivity with no pending calls, jobs, or live sessions before the lazy stdio proxy stops its worker (`0` disables). |
+| `WATCHSKILL_MODEL_IDLE_UNLOAD_SECONDS` | float | `300.0` | Seconds of inactivity before an active worker drops cached embedding and OCR models to reclaim RAM (`0` disables idle eviction). |
 | `WATCHSKILL_MCP_INLINE_UI` | bool | `false` | Attach the viewer page to MCP results as a `ui://` resource. Clients that render it (Goose, LibreChat, mcp-ui inspectors) show a scrubbable timeline inline; the rest ignore the block. Off by default — it is a large payload most clients cannot use yet. Text stays the first block, so turning it on never changes what a non-rendering client sees. |
 | `WATCHSKILL_API_BEARER_TOKEN` | secret | unset | Bearer token for the REST API. Unset = local only: the API refuses to bind to a non-loopback host without it (`config.public_bind_no_token`). |
 

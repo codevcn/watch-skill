@@ -362,6 +362,19 @@ class Settings(BaseSettings):
         "False keeps idle RAM (~80-130 MB) by pre-importing native modules only "
         "and loading weights on first use.",
     )
+    mcp_lazy_worker: bool = Field(
+        default=True,
+        description="Front stdio `watch-skill serve` with a tiny stdlib proxy "
+        "that serves cached discovery/ping responses and only spawns the full "
+        "MCP worker on actual tool/resource calls.",
+    )
+    mcp_worker_idle_seconds: float = Field(
+        default=300.0,
+        ge=0.0,
+        description="Seconds of inactivity with no active calls, durable jobs, "
+        "or live sessions before the lazy stdio proxy shuts down its worker "
+        "(0 keeps the worker alive).",
+    )
     model_idle_unload_seconds: float = Field(
         default=300.0,
         ge=0.0,

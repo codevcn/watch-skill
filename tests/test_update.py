@@ -390,3 +390,87 @@ def test_cli_update_error_envelope_json() -> None:
     assert data["ok"] is False
     assert data["error"]["code"] == "update.hash_mismatch"
     assert data["error"]["fix"] == "Retry running watch-skill update."
+
+
+def test_download_and_verify_reports_progress_chunks(tmp_path: Path) -> None:
+    import hashlib
+    import io
+
+    payload = b"A" * 200_000
+    digest = hashlib.sha256(payload).hexdigest()
+    info = InstallationInfo(
+        kind=InstallKind.WINDOWS_INNO,
+        executable_path=tmp_path / "watch-skill.exe",
+        version="1.5.12",
+    )
+    strat = WindowsInnoStrategy(info)
+    asset = UpdateAsset(
+        name="watch-skill-installer.exe",
+        download_url="https://fake/watch-skill-installer.exe",
+        size=len(payload),
+        expected_sha256=digest,
+    )
+
+    class _FakeResp(io.BytesIO):
+        headers = {"Content-Length": str(len(payload))}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    logs: list[str] = []
+    target = tmp_path / "out" / "watch-skill-installer.exe"
+    with patch("urllib.request.urlopen", return_value=_FakeResp(payload)):
+        strat.download_and_verify(asset, target, progress=logs.append)
+
+    assert target.read_bytes() == payload
+    assert any("Downloading watch-skill-installer.exe" in m for m in logs)
+    assert any("100%" in m for m in logs)
+    assert any("Verifying SHA-256" in m for m in logs)
+    assert any("SHA-256 ok" in m for m in logs)
+
+
+def test_cli_update_human_mode_emits_progress_and_handoff_details(tmp_path: Path) -> None:
+    import io
+
+    from watch_skill.surfaces.cli import main as cli_main
+
+    sample_res = UpdateResult(
+        ok=True,
+        status=UpdateStatus.HANDOFF_STARTED,
+        current_version="1.5.12",
+        target_version="1.5.13",
+        update_available=True,
+        install={"kind": "windows_inno"},
+        strategy="inno_installer",
+        verification={"sha256": "verified", "log_file": str(tmp_path / "install.log")},
+        message="Installer process launched successfully.",
+    )
+
+    def fake_run_update(**kwargs):
+        cb = kwargs.get("progress")
+        assert cb is not None
+        cb("Checking for updates...")
+        cb("Downloading watch-skill-installer.exe: 100%")
+        return sample_res
+
+    from rich.console import Console
+
+    buf = io.StringIO()
+    orig_console = cli_main._console
+    cli_main._console = Console(file=buf, width=200, no_color=True, highlight=False)
+    try:
+        with patch("watch_skill.update.run_update", side_effect=fake_run_update):
+            res = runner.invoke(app, ["update"])
+    finally:
+        cli_main._console = orig_console
+
+    assert res.exit_code == 0
+    rendered = buf.getvalue()
+    assert "Checking for updates..." in rendered
+    assert "Downloading watch-skill-installer.exe: 100%" in rendered
+    assert "Installer started for v1.5.13" in rendered
+    assert "install.log" in rendered
+    assert "watch-skill --version" in rendered
