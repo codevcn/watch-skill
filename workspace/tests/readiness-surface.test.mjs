@@ -60,7 +60,7 @@ function health(overrides = {}) {
     requestId: 'req_test',
     phase: 'ready',
     blocker: 'connected',
-    coreVersion: '1.5.12',
+    coreVersion: '1.5.13',
     coreBuild: 'test',
     protocolVersion: 1,
     protocolMin: 1,
