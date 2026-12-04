@@ -1,6 +1,6 @@
 ; Inno Setup script for Watch Skill Windows Installer
 #ifndef MyAppVersion
-#define MyAppVersion "1.5.13"
+#define MyAppVersion "1.5.14"
 #endif
 
 [Setup]

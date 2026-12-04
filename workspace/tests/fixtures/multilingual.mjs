@@ -91,7 +91,7 @@ export function evidenceTextFor(sample, extras = {}) {
     direction: sample.direction,
     languageConfidence: null,
     producer: 'watch-core',
-    producerVersion: '1.5.13',
+    producerVersion: '1.5.14',
     translations: [],
     qualityWarnings: [],
     ...extras,
