@@ -78,6 +78,13 @@ while True:
             "result": {"resources": [{"name": "workspace", "uri": "ui://watch-skill/workspace"}]},
         }) + "\n")
         sys.stdout.flush()
+    elif method == "logging/setLevel":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {},
+        }) + "\n")
+        sys.stdout.flush()
     elif method == "tools/call":
         if crash_on_call:
             sys.exit(2)
@@ -352,3 +359,121 @@ assert not found, f"heavy modules imported on idle serve fast-path: {found}"
     )
     assert result.returncode == 0, f"stderr={result.stderr}\nstdout={result.stdout}"
     assert "HEAVY=[]" in result.stdout
+
+
+def test_proxy_client_probes_do_not_spawn_worker_once_manifest_cached(
+    tmp_path: Path,
+) -> None:
+    """Startup probes (`server/discover`, `logging/setLevel` request,
+    unsupported `completion/complete`, or newer `protocolVersion`) must never
+    wake the heavy worker once `mcp-manifest.json` is cached."""
+    worker_py = tmp_path / "fake_worker.py"
+    worker_py.write_text(_FAKE_WORKER_SCRIPT, encoding="utf-8")
+    spawn_log = tmp_path / "spawns.txt"
+    data_dir = tmp_path / "data"
+    worker_cmd = [sys.executable, str(worker_py), str(spawn_log), "ok", proxy_mod.__version__]
+
+    # Run 1: cold start with only initialize + tools/list + server/discover (no resources/list).
+    out1 = io.StringIO()
+    p1 = proxy_mod.StdioMcpProxy(
+        data_dir=data_dir,
+        idle_seconds=0.0,
+        worker_command=worker_cmd,
+        stdin=io.StringIO(
+            "\n".join([
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}}}),
+                json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+                json.dumps({"jsonrpc": "2.0", "id": 3, "method": "server/discover", "params": {"_meta": {"io.modelcontextprotocol/ui": {}}}}),
+            ])
+            + "\n"
+        ),
+        stdout=out1,
+    )
+    assert p1.run() == 0
+    assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1
+    assert p1._manifest_ready_for_idle_fastpath() is True
+    assert p1._served_active_call is False
+
+    # Run 2: second IDE launch with future protocolVersion + startup probes -> ZERO worker spawns.
+    probe_msgs = [
+        {"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"protocolVersion": "2026-01-20", "capabilities": {}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 11, "method": "logging/setLevel", "params": {"level": "info"}},
+        {"jsonrpc": "2.0", "id": 12, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 13, "method": "server/discover", "params": {"_meta": {"io.modelcontextprotocol/ui": {}}}},
+        {"jsonrpc": "2.0", "id": 14, "method": "completion/complete", "params": {"ref": {"type": "ref/resource", "uri": "ui://watch-skill/workspace"}, "argument": {"name": "x", "value": ""}}},
+    ]
+    out2 = io.StringIO()
+    p2 = proxy_mod.StdioMcpProxy(
+        data_dir=data_dir,
+        idle_seconds=0.0,
+        worker_command=worker_cmd,
+        stdin=io.StringIO("\n".join(json.dumps(m) for m in probe_msgs) + "\n"),
+        stdout=out2,
+    )
+    assert p2.run() == 0
+    assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1
+    resps2 = {r["id"]: r for r in _read_responses(out2.getvalue())}
+    assert resps2[10]["result"]["protocolVersion"] == "2025-11-25"
+    assert resps2[11]["result"] == {}
+    assert resps2[12]["result"]["tools"][0]["name"] == "list_videos"
+    assert resps2[13]["error"]["code"] == -32602
+    assert resps2[14]["error"]["code"] == -32601
+
+    # Run 3: cached logging/setLevel request is replayed silently on real wake, with no leaked internal ID.
+    out3 = io.StringIO()
+    p3 = proxy_mod.StdioMcpProxy(
+        data_dir=data_dir,
+        idle_seconds=0.0,
+        worker_command=worker_cmd,
+        stdin=io.StringIO(
+            "\n".join([
+                json.dumps({"jsonrpc": "2.0", "id": 20, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}}}),
+                json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                json.dumps({"jsonrpc": "2.0", "id": 21, "method": "logging/setLevel", "params": {"level": "debug"}}),
+                json.dumps({"jsonrpc": "2.0", "id": 22, "method": "tools/call", "params": {"name": "list_videos", "arguments": {}}}),
+            ])
+            + "\n"
+        ),
+        stdout=out3,
+    )
+    assert p3.run() == 0
+    assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 2
+    resps3 = _read_responses(out3.getvalue())
+    assert [r["id"] for r in resps3] == [20, 21, 22]
+    assert json.loads(resps3[2]["result"]["content"][0]["text"])["tool"] == "list_videos"
+
+
+def test_proxy_fast_idle_reap_without_resources_list(tmp_path: Path) -> None:
+    """Clients that only discover tools (without `resources/list`) must still
+    trigger the 15s manifest-capture fast reap instead of idling for 300s."""
+    worker_py = tmp_path / "fake_worker.py"
+    worker_py.write_text(_FAKE_WORKER_SCRIPT, encoding="utf-8")
+    proxy = proxy_mod.StdioMcpProxy(
+        data_dir=tmp_path / "data",
+        idle_seconds=300.0,
+        worker_command=[sys.executable, str(worker_py), str(tmp_path / "spawns.txt"), "ok"],
+        stdin=io.StringIO(""),
+        stdout=io.StringIO(),
+    )
+    try:
+        proxy._handle_client_message({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "capabilities": {}},
+        })
+        proxy._handle_client_message({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        proxy._handle_client_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and proxy._pending_client_ids:
+            time.sleep(0.02)
+        assert not proxy._pending_client_ids
+        assert proxy._worker is not None
+
+        past_fast_idle = proxy._last_activity + proxy_mod._MANIFEST_CAPTURE_IDLE_SECONDS + 1.0
+        assert proxy.maybe_reap_idle(now=past_fast_idle) is True
+        assert proxy._worker is None
+    finally:
+        proxy._stop_worker()

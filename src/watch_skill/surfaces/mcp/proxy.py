@@ -26,13 +26,47 @@ from typing import Any
 from watch_skill import __version__
 
 _PROXY_INIT_ID = "__ws_proxy_init__"
+_PROXY_LOG_ID = "__ws_proxy_log__"
 _DEFAULT_IDLE_SECONDS = 300.0
 _MANIFEST_CAPTURE_IDLE_SECONDS = 15.0
+_LATEST_PROTOCOL_VERSION = "2025-11-25"
 _SUPPORTED_PROTOCOL_VERSIONS = frozenset({
     "2024-11-05",
     "2025-03-26",
     "2025-06-18",
-    "2025-11-25",
+    _LATEST_PROTOCOL_VERSION,
+})
+_VALID_LOG_LEVELS = frozenset({
+    "debug",
+    "info",
+    "notice",
+    "warning",
+    "error",
+    "critical",
+    "alert",
+    "emergency",
+})
+# Exact set of JSON-RPC request methods modeled by MCP SDK's ClientRequest.
+# Non-standard discovery/probe methods (e.g. `server/discover`) always fail
+# FastMCP validation with -32602 and must never wake the worker once cached.
+_MCP_CLIENT_REQUEST_METHODS = frozenset({
+    "ping",
+    "initialize",
+    "completion/complete",
+    "logging/setLevel",
+    "prompts/get",
+    "prompts/list",
+    "resources/list",
+    "resources/templates/list",
+    "resources/read",
+    "resources/subscribe",
+    "resources/unsubscribe",
+    "tools/call",
+    "tools/list",
+    "tasks/get",
+    "tasks/result",
+    "tasks/list",
+    "tasks/cancel",
 })
 _FALSEY = frozenset({"0", "false", "no", "off"})
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -220,7 +254,8 @@ class StdioMcpProxy:
             "clientInfo": {"name": "watch-skill-proxy", "version": __version__},
         }
         self._initialized_notif: dict[str, Any] | None = None
-        self._logging_notif: dict[str, Any] | None = None
+        self._logging_req: dict[str, Any] | None = None
+        self._logging_as_request = False
         self._served_active_call = False
         self._last_activity = time.monotonic()
 
@@ -255,6 +290,31 @@ class StdioMcpProxy:
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         return subprocess.Popen(self._worker_command, **kwargs)
 
+    def _send_internal_request_locked(
+        self,
+        handle: _WorkerHandle,
+        req_id: str,
+        payload: dict[str, Any],
+        label: str,
+    ) -> dict[str, Any]:
+        """Send an internal JSON-RPC request and drain stdout until its reply arrives."""
+        self._send_worker_line(handle, payload)
+        assert handle.proc.stdout is not None
+        while True:
+            raw = handle.proc.stdout.readline()
+            if not raw:
+                raise RuntimeError(f"MCP worker exited before completing {label}")
+            raw_stripped = raw.strip()
+            if not raw_stripped:
+                continue
+            try:
+                msg = json.loads(raw_stripped)
+            except ValueError:
+                continue
+            if isinstance(msg, dict) and msg.get("id") == req_id:
+                return msg
+            self._write_client(msg)
+
     def _handshake_worker_locked(self, handle: _WorkerHandle) -> None:
         """Perform background MCP initialize + notifications/initialized on wake."""
         init_req = {
@@ -263,24 +323,14 @@ class StdioMcpProxy:
             "method": "initialize",
             "params": self._client_init_params,
         }
-        self._send_worker_line(handle, init_req)
-        assert handle.proc.stdout is not None
-        while True:
-            raw = handle.proc.stdout.readline()
-            if not raw:
-                raise RuntimeError("MCP worker exited before completing initialize")
-            raw_stripped = raw.strip()
-            if not raw_stripped:
-                continue
-            try:
-                msg = json.loads(raw_stripped)
-            except ValueError:
-                continue
-            if isinstance(msg, dict) and msg.get("id") == _PROXY_INIT_ID:
-                if isinstance(msg.get("result"), dict):
-                    self._record_manifest("initialize", msg["result"])
-                break
-            self._write_client(msg)
+        init_resp = self._send_internal_request_locked(
+            handle,
+            _PROXY_INIT_ID,
+            init_req,
+            "initialize",
+        )
+        if isinstance(init_resp.get("result"), dict):
+            self._record_manifest("initialize", init_resp["result"])
 
         init_notif = (
             self._initialized_notif
@@ -288,8 +338,18 @@ class StdioMcpProxy:
             else {"jsonrpc": "2.0", "method": "notifications/initialized"}
         )
         self._send_worker_line(handle, init_notif)
-        if self._logging_notif is not None:
-            self._send_worker_line(handle, self._logging_notif)
+        if self._logging_req is not None:
+            if self._logging_as_request:
+                replay = dict(self._logging_req)
+                replay["id"] = _PROXY_LOG_ID
+                self._send_internal_request_locked(
+                    handle,
+                    _PROXY_LOG_ID,
+                    replay,
+                    "logging/setLevel",
+                )
+            else:
+                self._send_worker_line(handle, self._logging_req)
 
     def _ensure_worker_locked(self, *, send_init: bool = True) -> _WorkerHandle:
         if self._worker is not None and self._worker.proc.poll() is None:
@@ -360,7 +420,21 @@ class StdioMcpProxy:
         key = key_map.get(method)
         if key is None:
             return
-        changed = self._manifest.get(key) != result or self._manifest.get("version") != __version__
+        existing = self._manifest.get(key)
+        same_version = self._manifest.get("version") == __version__
+        # Different IDEs negotiate different supported protocolVersion strings
+        # (e.g. 2025-11-25 vs 2025-06-18); avoid rewriting the manifest for that alone.
+        if (
+            key == "initialize_result"
+            and same_version
+            and isinstance(existing, dict)
+            and existing.get("protocolVersion") in _SUPPORTED_PROTOCOL_VERSIONS
+            and result.get("protocolVersion") in _SUPPORTED_PROTOCOL_VERSIONS
+            and {k: v for k, v in existing.items() if k != "protocolVersion"}
+            == {k: v for k, v in result.items() if k != "protocolVersion"}
+        ):
+            return
+        changed = existing != result or not same_version
         self._manifest["version"] = __version__
         self._manifest[key] = result
         if changed:
@@ -369,7 +443,7 @@ class StdioMcpProxy:
     def _manifest_ready_for_idle_fastpath(self) -> bool:
         return all(
             k in self._manifest
-            for k in ("initialize_result", "tools_list", "resources_list")
+            for k in ("initialize_result", "tools_list")
         )
 
     def _worker_reader_loop(self, handle: _WorkerHandle) -> None:
@@ -469,6 +543,21 @@ class StdioMcpProxy:
             return True
 
         with self._lock:
+            if (
+                method not in _MCP_CLIENT_REQUEST_METHODS
+                and self._manifest_ready_for_idle_fastpath()
+            ):
+                self._write_client({
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid request parameters",
+                        "data": "",
+                    },
+                })
+                return True
+
             worker_running = self._worker is not None and self._worker.proc.poll() is None
             if worker_running:
                 return False
@@ -479,13 +568,49 @@ class StdioMcpProxy:
                     return False
                 params = msg.get("params") or {}
                 client_pv = params.get("protocolVersion")
-                if client_pv and client_pv not in _SUPPORTED_PROTOCOL_VERSIONS:
-                    return False
                 result = dict(cached)
                 if client_pv:
-                    result["protocolVersion"] = client_pv
+                    result["protocolVersion"] = (
+                        client_pv
+                        if client_pv in _SUPPORTED_PROTOCOL_VERSIONS
+                        else _LATEST_PROTOCOL_VERSION
+                    )
                 self._write_client({"jsonrpc": "2.0", "id": msg_id, "result": result})
                 return True
+
+            if method == "logging/setLevel":
+                params = msg.get("params")
+                level = params.get("level") if isinstance(params, dict) else None
+                if (
+                    isinstance(self._manifest.get("initialize_result"), dict)
+                    and isinstance(level, str)
+                    and level in _VALID_LOG_LEVELS
+                ):
+                    self._logging_req = {
+                        "jsonrpc": "2.0",
+                        "method": "logging/setLevel",
+                        "params": dict(params),
+                    }
+                    self._logging_as_request = True
+                    self._write_client({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+                    return True
+                return False
+
+            if method == "completion/complete":
+                cached_init = self._manifest.get("initialize_result")
+                if isinstance(cached_init, dict):
+                    caps = cached_init.get("capabilities") or {}
+                    if not (isinstance(caps, dict) and caps.get("completions")):
+                        self._write_client({
+                            "jsonrpc": "2.0",
+                            "id": msg_id,
+                            "error": {
+                                "code": -32601,
+                                "message": "Method not found",
+                            },
+                        })
+                        return True
+                return False
 
             discovery_keys = {
                 "tools/list": "tools_list",
@@ -538,7 +663,8 @@ class StdioMcpProxy:
             if method == "notifications/initialized":
                 self._initialized_notif = msg
             elif method == "logging/setLevel":
-                self._logging_notif = msg
+                self._logging_req = msg
+                self._logging_as_request = False
             with self._lock:
                 handle = self._worker
                 if handle is not None and handle.proc.poll() is None:
@@ -568,7 +694,10 @@ class StdioMcpProxy:
             ):
                 self._forward_to_worker(msg, capture_method=str(method))
             else:
-                self._forward_to_worker(msg, active_call=True)
+                is_active = method not in {"logging/setLevel", "completion/complete"} and (
+                    method in _MCP_CLIENT_REQUEST_METHODS
+                )
+                self._forward_to_worker(msg, active_call=is_active)
         except Exception as exc:
             self._write_client({
                 "jsonrpc": "2.0",
