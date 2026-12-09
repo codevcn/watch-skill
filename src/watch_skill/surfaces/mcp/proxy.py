@@ -11,6 +11,7 @@ exist yet) and is shut down once idle with no active tool calls or durable jobs.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -146,16 +147,100 @@ def _manifest_path(data_dir: Path) -> Path:
     return data_dir / "mcp-manifest.json"
 
 
-def _load_manifest(data_dir: Path) -> dict[str, Any]:
+_LEGACY_REMOVED_TOOLS = frozenset({
+    "capture",
+    "loop_start",
+    "loop_iterate",
+    "loop_status",
+    "loop_video_gen",
+    "loop_game",
+    "loop_monitor",
+    "verify_contract",
+    "get_evidence",
+    "start_live_watch",
+    "observe_live",
+    "ask_live",
+    "aligned_evidence",
+    "fused_timeline",
+    "get_live_status",
+    "stop_live_watch",
+    "capture_capabilities",
+    "watch_workspace",
+    "workspace_snapshot",
+    "workspace_delta",
+})
+
+
+def compute_schema_fingerprint(worker_command: list[str] | None = None) -> str:
+    """Compute a stdlib-only fingerprint for the current MCP server contract.
+
+    Incorporates package version, the worker server module bytes (or frozen binary
+    stat), and any overridden worker command so stale v1.x manifests or edited
+    tool schemas are invalidated without importing FastMCP/Typer at proxy startup.
+    """
+    hasher = hashlib.sha256()
+    hasher.update(__version__.encode("utf-8"))
+    hasher.update(b"|")
+    if worker_command is None or worker_command == _default_worker_command():
+        server_path = Path(__file__).with_name("server.py")
+        if server_path.is_file():
+            try:
+                hasher.update(server_path.read_bytes())
+            except OSError:
+                hasher.update(str(server_path).encode("utf-8"))
+        elif getattr(sys, "frozen", False):
+            exe = Path(sys.executable)
+            try:
+                st = exe.stat()
+                hasher.update(f"{exe}:{st.st_size}:{st.st_mtime_ns}".encode())
+            except OSError:
+                hasher.update(sys.executable.encode("utf-8"))
+    else:
+        hasher.update(json.dumps(worker_command, ensure_ascii=False).encode("utf-8"))
+    return hasher.hexdigest()[:16]
+
+
+def _has_stale_legacy_contract(data: dict[str, Any]) -> bool:
+    tools_list = data.get("tools_list")
+    if isinstance(tools_list, dict):
+        tools = tools_list.get("tools")
+        if isinstance(tools, list):
+            for entry in tools:
+                if isinstance(entry, dict) and entry.get("name") in _LEGACY_REMOVED_TOOLS:
+                    return True
+    resources_list = data.get("resources_list")
+    if isinstance(resources_list, dict):
+        resources = resources_list.get("resources")
+        if isinstance(resources, list):
+            for entry in resources:
+                if isinstance(entry, dict) and entry.get("uri") == "ui://watch-skill/workspace":
+                    return True
+    return False
+
+
+def _load_manifest(
+    data_dir: Path,
+    *,
+    expected_fingerprint: str | None = None,
+    enforce_contract_guard: bool = True,
+) -> dict[str, Any]:
+    fp = expected_fingerprint or compute_schema_fingerprint()
+    empty = {"version": __version__, "schema_fingerprint": fp}
     path = _manifest_path(data_dir)
     if not path.is_file():
-        return {"version": __version__}
+        return empty
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"version": __version__}
-    if not isinstance(data, dict) or data.get("version") != __version__:
-        return {"version": __version__}
+        return empty
+    if (
+        not isinstance(data, dict)
+        or data.get("version") != __version__
+        or data.get("schema_fingerprint") != fp
+    ):
+        return empty
+    if enforce_contract_guard and _has_stale_legacy_contract(data):
+        return empty
     return data
 
 
@@ -238,6 +323,8 @@ class StdioMcpProxy:
         self._lock = threading.RLock()
         self._stdout_lock = threading.Lock()
         self._worker: _WorkerHandle | None = None
+        self._custom_worker = worker_command is not None and worker_command != _default_worker_command()
+        self._fingerprint = compute_schema_fingerprint(self._worker_command)
         self._pending_client_ids: set[int | str] = set()
         self._pending_server_ids: set[int | str] = set()
         self._capture_targets: dict[int | str, str] = {}
@@ -253,7 +340,11 @@ class StdioMcpProxy:
         self._served_active_call = False
         self._last_activity = time.monotonic()
 
-        self._manifest = _load_manifest(self._data_dir)
+        self._manifest = _load_manifest(
+            self._data_dir,
+            expected_fingerprint=self._fingerprint,
+            enforce_contract_guard=not self._custom_worker,
+        )
 
     def _write_client(self, payload: dict[str, Any]) -> None:
         line = json.dumps(payload, ensure_ascii=False) + "\n"
@@ -415,7 +506,10 @@ class StdioMcpProxy:
         if key is None:
             return
         existing = self._manifest.get(key)
-        same_version = self._manifest.get("version") == __version__
+        same_version = (
+            self._manifest.get("version") == __version__
+            and self._manifest.get("schema_fingerprint") == self._fingerprint
+        )
         # Different IDEs negotiate different supported protocolVersion strings
         # (e.g. 2025-11-25 vs 2025-06-18); avoid rewriting the manifest for that alone.
         if (
@@ -430,6 +524,7 @@ class StdioMcpProxy:
             return
         changed = existing != result or not same_version
         self._manifest["version"] = __version__
+        self._manifest["schema_fingerprint"] = self._fingerprint
         self._manifest[key] = result
         if changed:
             _save_manifest(self._data_dir, self._manifest)

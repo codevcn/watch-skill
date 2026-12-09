@@ -469,3 +469,71 @@ def test_proxy_fast_idle_reap_without_resources_list(tmp_path: Path) -> None:
         assert proxy._worker is None
     finally:
         proxy._stop_worker()
+
+
+def test_proxy_invalidates_stale_v1514_manifest_and_schema_fingerprint(tmp_path: Path) -> None:
+    """Version changes, schema fingerprint drift, and legacy tools must invalidate cache."""
+    from watch_skill import __version__
+
+    worker_py = tmp_path / "fake_worker.py"
+    worker_py.write_text(_FAKE_WORKER_SCRIPT, encoding="utf-8")
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    worker_cmd = [sys.executable, str(worker_py), str(tmp_path / "spawns.txt"), "ok"]
+
+    # 1. Stale v1.5.14 manifest carrying pruned workspace/loop tools is ignored.
+    stale_v15 = {
+        "version": "1.5.14",
+        "initialize_result": {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "watch-skill", "version": "1.5.14"}},
+        "tools_list": {"tools": [{"name": "loop_start"}, {"name": "watch_workspace"}]},
+        "resources_list": {"resources": [{"uri": "ui://watch-skill/workspace"}]},
+    }
+    (data_dir / "mcp-manifest.json").write_text(json.dumps(stale_v15), encoding="utf-8")
+    loaded_old = proxy_mod._load_manifest(
+        data_dir, expected_fingerprint=proxy_mod.compute_schema_fingerprint(worker_cmd)
+    )
+    assert "tools_list" not in loaded_old
+
+    # 2. Same version, mismatched schema fingerprint is invalidated.
+    fp = proxy_mod.compute_schema_fingerprint(worker_cmd)
+    drifted = {
+        "version": __version__,
+        "schema_fingerprint": "0000000000000000",
+        "initialize_result": {"protocolVersion": "2025-11-25"},
+        "tools_list": {"tools": [{"name": "list_videos"}]},
+    }
+    (data_dir / "mcp-manifest.json").write_text(json.dumps(drifted), encoding="utf-8")
+    assert "tools_list" not in proxy_mod._load_manifest(data_dir, expected_fingerprint=fp)
+
+    # 3. Default-worker guard rejects legacy tool names even if version+fingerprint match.
+    forged = {
+        "version": __version__,
+        "schema_fingerprint": fp,
+        "initialize_result": {"protocolVersion": "2025-11-25"},
+        "tools_list": {"tools": [{"name": "watch_video"}, {"name": "loop_start"}]},
+    }
+    (data_dir / "mcp-manifest.json").write_text(json.dumps(forged), encoding="utf-8")
+    assert "tools_list" not in proxy_mod._load_manifest(
+        data_dir, expected_fingerprint=fp, enforce_contract_guard=True
+    )
+
+    # 4. End-to-end: proxy overwrites stale v1.5.14 manifest on fresh worker discovery.
+    (data_dir / "mcp-manifest.json").write_text(json.dumps(stale_v15), encoding="utf-8")
+    out = io.StringIO()
+    msgs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    ]
+    proxy = proxy_mod.StdioMcpProxy(
+        data_dir=data_dir,
+        idle_seconds=0.0,
+        worker_command=worker_cmd,
+        stdin=io.StringIO("\n".join(json.dumps(m) for m in msgs) + "\n"),
+        stdout=out,
+    )
+    assert proxy.run() == 0
+    resps = {r["id"]: r for r in _read_responses(out.getvalue())}
+    assert [t["name"] for t in resps[2]["result"]["tools"]] == ["list_videos"]
+    saved = json.loads((data_dir / "mcp-manifest.json").read_text(encoding="utf-8"))
+    assert saved["schema_fingerprint"] == fp

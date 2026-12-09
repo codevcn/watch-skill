@@ -5,6 +5,12 @@ Schema-versioned SQLite with FTS5 keyword search plus local ONNX embeddings
 scene frames/descriptions, and OCR blocks.
 """
 
+from watch_skill.index.inspect import (
+    compare_videos,
+    get_timeline,
+    get_video_info,
+    summarize_video,
+)
 from watch_skill.index.retrieval import (
     Hit,
     MomentContext,
@@ -27,12 +33,16 @@ __all__ = [
     "MomentContext",
     "ask_video",
     "check_freshness",
+    "compare_videos",
     "get_moment",
+    "get_timeline",
     "get_video",
+    "get_video_info",
     "hybrid_search",
     "index_watch_result",
     "list_videos",
     "search_videos",
     "source_revisions",
+    "summarize_video",
     "video_id_for",
 ]

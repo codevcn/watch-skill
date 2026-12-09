@@ -1,0 +1,966 @@
+"""Structured video inspection, timeline pagination, summarization, and comparison.
+
+Every function here reads strictly from the persistent SQLite index and on-disk
+frame metadata — never re-downloading media, never triggering re-perception,
+and never silently inventing unsupported claims or timestamps.
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any, Literal
+
+from watch_skill.errors import IndexError_
+from watch_skill.index.db import connect
+from watch_skill.index.store import check_freshness, get_video, require_current
+from watch_skill.index.textnorm import normalize_for_search
+from watch_skill.perceive.budget import format_time
+
+TIMELINE_MODALITIES: tuple[str, ...] = ("transcript", "ocr", "scene", "frame")
+_MODALITY_ORDER = {name: idx for idx, name in enumerate(TIMELINE_MODALITIES)}
+_SUMMARY_DETAILS: frozenset[str] = frozenset({"brief", "standard", "detailed"})
+_DEFAULT_TIMELINE_LIMIT = 50
+_MAX_TIMELINE_LIMIT = 200
+_COMPARE_MIN_VIDEOS = 2
+_COMPARE_MAX_VIDEOS = 5
+_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+    "have", "has", "had", "not", "but", "you", "your", "can", "will", "into",
+    "about", "what", "when", "where", "which", "how", "why", "who", "all",
+    "any", "each", "more", "some", "than", "then", "them", "they", "their",
+    "there", "here", "one", "two", "also", "been", "being", "over", "just",
+})
+
+
+def _require_indexed_video(video_id: str) -> dict[str, Any]:
+    row = get_video(video_id)
+    if row is None:
+        raise IndexError_(
+            f"video not indexed: {video_id}",
+            code="index.video_not_found",
+            fix="run `watch-skill watch <source>` / `watch_video` first, or call `list_videos`",
+        )
+    return row
+
+
+def _validate_range(
+    start: float | None, end: float | None, duration: float
+) -> tuple[float, float]:
+    if start is not None and start < 0:
+        raise IndexError_(
+            f"start must be non-negative (got {start})",
+            code="index.invalid_range",
+            fix="pass a non-negative `start` timestamp in seconds",
+        )
+    if end is not None and end < 0:
+        raise IndexError_(
+            f"end must be non-negative (got {end})",
+            code="index.invalid_range",
+            fix="pass a non-negative `end` timestamp in seconds",
+        )
+    if start is not None and end is not None and end <= start:
+        raise IndexError_(
+            f"end ({end}) must be greater than start ({start})",
+            code="index.invalid_range",
+            fix="pass `end` strictly greater than `start`, or omit one bound",
+        )
+    lo = float(start) if start is not None else 0.0
+    if end is not None:
+        hi = float(end)
+    elif duration > 0:
+        hi = max(float(duration), lo)
+    else:
+        hi = float("inf")
+    return lo, hi
+
+
+def _index_revision_stamp(conn: sqlite3.Connection, video: dict[str, Any]) -> str:
+    """Digest binding timeline pagination to this video's current index contents."""
+    vid = video["id"]
+    seg = conn.execute(
+        "SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS m FROM segments WHERE video_id = ?",
+        (vid,),
+    ).fetchone()
+    scn = conn.execute(
+        "SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS m FROM scenes WHERE video_id = ?",
+        (vid,),
+    ).fetchone()
+    ocr = conn.execute(
+        "SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS m FROM ocr_blocks WHERE video_id = ?",
+        (vid,),
+    ).fetchone()
+    raw = "|".join([
+        vid,
+        str(video.get("revision_id") or ""),
+        str(video.get("content_digest") or ""),
+        str(video.get("last_analyzed_at") or ""),
+        f"{seg['n']}:{seg['m']}:{scn['n']}:{scn['m']}:{ocr['n']}:{ocr['m']}",
+    ])
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _filter_digest(
+    start: float | None, end: float | None, modalities: list[str]
+) -> str:
+    payload = json.dumps(
+        {"s": start, "e": end, "m": modalities}, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
+def _encode_cursor(
+    *, video_id: str, stamp: str, flt: str, offset: int
+) -> str:
+    body = json.dumps(
+        {"v": 1, "vid": video_id, "stamp": stamp, "flt": flt, "off": offset},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(body).decode("ascii").rstrip("=")
+
+
+def _decode_cursor(
+    cursor: str, *, expected_vid: str, expected_stamp: str, expected_flt: str
+) -> int:
+    padded = cursor + "=" * (-len(cursor) % 4)
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, binascii.Error) as exc:
+        raise IndexError_(
+            "invalid timeline cursor",
+            code="index.cursor_stale",
+            fix="restart timeline pagination with `cursor=None`",
+        ) from exc
+    if (
+        not isinstance(payload, dict)
+        or payload.get("v") != 1
+        or payload.get("vid") != expected_vid
+        or payload.get("stamp") != expected_stamp
+        or payload.get("flt") != expected_flt
+        or not isinstance(payload.get("off"), int)
+        or payload["off"] < 0
+    ):
+        raise IndexError_(
+            "timeline cursor no longer matches the indexed video revision or filter",
+            code="index.cursor_stale",
+            fix="the video index changed or cursor belongs to another query; restart with `cursor=None`",
+        )
+    return int(payload["off"])
+
+
+def _safe_json_loads(raw: str | None) -> Any:
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
+def get_video_info(video_id: str) -> dict[str, Any]:
+    """Return stored metadata, coverage, freshness, revision, storage, and gaps.
+
+    Does not re-analyze media or hit the network.
+    """
+    row = _require_indexed_video(video_id)
+    vid = row["id"]
+    freshness = check_freshness(video_id)
+
+    conn = connect()
+    try:
+        seg_count = int(conn.execute(
+            "SELECT COUNT(*) AS n FROM segments WHERE video_id = ?", (vid,)
+        ).fetchone()["n"])
+        frame_count = int(conn.execute(
+            "SELECT COUNT(*) AS n FROM scenes WHERE video_id = ?", (vid,)
+        ).fetchone()["n"])
+        desc_count = int(conn.execute(
+            "SELECT COUNT(*) AS n FROM scenes WHERE video_id = ? AND description IS NOT NULL AND description != ''",
+            (vid,),
+        ).fetchone()["n"])
+        ocr_count = int(conn.execute(
+            "SELECT COUNT(*) AS n FROM ocr_blocks WHERE video_id = ?", (vid,)
+        ).fetchone()["n"])
+        ocr_frame_count = int(conn.execute(
+            "SELECT COUNT(DISTINCT scene_row_id) AS n FROM ocr_blocks WHERE video_id = ?",
+            (vid,),
+        ).fetchone()["n"])
+        emb_row = conn.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(vector)), 0) AS bytes "
+            "FROM embeddings WHERE video_id = ?",
+            (vid,),
+        ).fetchone()
+        notes_count = int(conn.execute(
+            "SELECT COUNT(*) AS n FROM notes WHERE video_id = ?", (vid,)
+        ).fetchone()["n"])
+        rev_row = (
+            conn.execute(
+                "SELECT digest_algorithm, digest_source, acquired_at "
+                "FROM revisions WHERE id = ?",
+                (row["revision_id"],),
+            ).fetchone()
+            if row.get("revision_id")
+            else None
+        )
+        frame_paths = [
+            r["frame_path"]
+            for r in conn.execute(
+                "SELECT frame_path FROM scenes WHERE video_id = ?", (vid,)
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+    present_files = 0
+    missing_files = 0
+    for fp in frame_paths:
+        if fp and Path(fp).is_file():
+            present_files += 1
+        else:
+            missing_files += 1
+
+    frames_dir = Path(row["frames_dir"]) if row.get("frames_dir") else None
+    frames_bytes = 0
+    if frames_dir and frames_dir.is_dir():
+        for entry in frames_dir.iterdir():
+            if entry.is_file() and not entry.is_symlink():
+                try:
+                    frames_bytes += entry.stat().st_size
+                except OSError:
+                    pass
+
+    coverage = _safe_json_loads(row.get("coverage_json"))
+    if coverage is None:
+        coverage = {
+            "status": "unknown",
+            "reason": "indexed before perception coverage metadata was recorded",
+        }
+
+    limitations: list[str] = []
+    if freshness.get("state") != "fresh":
+        limitations.append(
+            f"source freshness is `{freshness.get('state')}`: {freshness.get('reason', '')}".strip()
+        )
+    if row.get("fps") is None or row.get("codec") is None:
+        limitations.append("stream fps/codec not recorded on this index row")
+    if coverage.get("status") == "unknown":
+        limitations.append(str(coverage.get("reason", "sampling coverage is unknown")))
+    if seg_count == 0:
+        limitations.append("no transcript segments indexed")
+    if ocr_count == 0:
+        limitations.append("no on-screen OCR blocks indexed")
+    if missing_files > 0:
+        limitations.append(f"{missing_files} referenced frame file(s) missing from disk")
+
+    return {
+        "video_id": vid,
+        "source": row["source"],
+        "title": row.get("title"),
+        "uploader": row.get("uploader"),
+        "duration_seconds": float(row.get("duration_seconds") or 0.0),
+        "width": row.get("width"),
+        "height": row.get("height"),
+        "resolution": {"width": row.get("width"), "height": row.get("height")},
+        "fps": row.get("fps"),
+        "codec": row.get("codec"),
+        "transcript": {
+            "available": seg_count > 0 or (bool(row.get("transcript_source")) and row.get("transcript_source") != "none"),
+            "source": row.get("transcript_source"),
+            "segment_count": seg_count,
+        },
+        "ocr": {
+            "available": ocr_count > 0,
+            "block_count": ocr_count,
+            "frames_with_ocr": ocr_frame_count,
+        },
+        "frames": {
+            "count": frame_count,
+            "descriptions_count": desc_count,
+            "frames_dir": row.get("frames_dir"),
+            "files_present": present_files,
+            "missing_files": missing_files,
+        },
+        "coverage": coverage,
+        "revision": {
+            "asset_id": row.get("asset_id"),
+            "revision_id": row.get("revision_id"),
+            "content_digest": row.get("content_digest"),
+            "digest_algorithm": rev_row["digest_algorithm"] if rev_row else None,
+            "digest_source": rev_row["digest_source"] if rev_row else None,
+            "acquired_at": rev_row["acquired_at"] if rev_row else None,
+            "superseded": bool(row.get("superseded_at")),
+            "superseded_at": row.get("superseded_at"),
+        },
+        "freshness": freshness,
+        "storage": {
+            "frames_bytes": frames_bytes,
+            "embeddings_bytes": int(emb_row["bytes"]),
+            "embeddings_count": int(emb_row["n"]),
+            "notes_count": notes_count,
+        },
+        "created_at": row.get("created_at"),
+        "last_analyzed_at": row.get("last_analyzed_at"),
+        "limitations": limitations,
+    }
+
+
+def get_timeline(
+    video_id: str,
+    start: float | None = None,
+    end: float | None = None,
+    modalities: list[str] | None = None,
+    limit: int = _DEFAULT_TIMELINE_LIMIT,
+    cursor: str | None = None,
+    *,
+    allow_stale: bool = False,
+) -> dict[str, Any]:
+    """Return chronologically ordered index events with revision-bound pagination.
+
+    Supports ``transcript``, ``ocr``, ``scene``, and ``frame`` (path metadata only;
+    never embeds frame image bytes or calls any LLM).
+    """
+    row = _require_indexed_video(video_id)
+    freshness = require_current(video_id, allow_stale=allow_stale)
+
+    if limit < 1 or limit > _MAX_TIMELINE_LIMIT:
+        raise IndexError_(
+            f"limit must be between 1 and {_MAX_TIMELINE_LIMIT} (got {limit})",
+            code="index.invalid_limit",
+            fix=f"pass `limit` between 1 and {_MAX_TIMELINE_LIMIT} (default {_DEFAULT_TIMELINE_LIMIT})",
+        )
+
+    duration = float(row.get("duration_seconds") or 0.0)
+    lo, hi = _validate_range(start, end, duration)
+
+    if modalities is None:
+        selected = list(TIMELINE_MODALITIES)
+    else:
+        seen: list[str] = []
+        for raw_m in modalities:
+            mod = str(raw_m).strip().lower()
+            if mod not in _MODALITY_ORDER:
+                raise IndexError_(
+                    f"unsupported timeline modality: {raw_m!r}",
+                    code="index.invalid_modality",
+                    fix=f"choose modalities from: {', '.join(TIMELINE_MODALITIES)}",
+                )
+            if mod not in seen:
+                seen.append(mod)
+        if not seen:
+            raise IndexError_(
+                "modalities cannot be empty",
+                code="index.invalid_modality",
+                fix=f"omit modalities or pick from: {', '.join(TIMELINE_MODALITIES)}",
+            )
+        selected = seen
+
+    conn = connect()
+    try:
+        vid = row["id"]
+        stamp = _index_revision_stamp(conn, row)
+        flt = _filter_digest(start, end, selected)
+        offset = 0
+        if cursor is not None and cursor != "":
+            offset = _decode_cursor(
+                cursor, expected_vid=vid, expected_stamp=stamp, expected_flt=flt
+            )
+
+        items: list[dict[str, Any]] = []
+        if "transcript" in selected:
+            for seg in conn.execute(
+                "SELECT id, start, end, text FROM segments "
+                "WHERE video_id = ? AND end >= ? AND start <= ? ORDER BY start, id",
+                (vid, lo, hi),
+            ).fetchall():
+                items.append({
+                    "modality": "transcript",
+                    "timestamp": float(seg["start"]),
+                    "end_timestamp": float(seg["end"]),
+                    "ref_id": int(seg["id"]),
+                    "text": seg["text"],
+                    "source": row.get("transcript_source"),
+                })
+
+        if "ocr" in selected:
+            for block in conn.execute(
+                "SELECT id, scene_row_id, timestamp, text, x1, y1, x2, y2, confidence "
+                "FROM ocr_blocks WHERE video_id = ? AND timestamp BETWEEN ? AND ? "
+                "ORDER BY timestamp, id",
+                (vid, lo, hi),
+            ).fetchall():
+                items.append({
+                    "modality": "ocr",
+                    "timestamp": float(block["timestamp"]),
+                    "ref_id": int(block["id"]),
+                    "scene_row_id": block["scene_row_id"],
+                    "text": block["text"],
+                    "confidence": block["confidence"],
+                    "bbox": [block["x1"], block["y1"], block["x2"], block["y2"]],
+                })
+
+        if "scene" in selected or "frame" in selected:
+            scene_rows = conn.execute(
+                "SELECT id, scene_id, timestamp, frame_path, phash, reason, description "
+                "FROM scenes WHERE video_id = ? AND timestamp BETWEEN ? AND ? "
+                "ORDER BY timestamp, id",
+                (vid, lo, hi),
+            ).fetchall()
+            if "scene" in selected:
+                for scn in scene_rows:
+                    items.append({
+                        "modality": "scene",
+                        "timestamp": float(scn["timestamp"]),
+                        "ref_id": int(scn["id"]),
+                        "scene_id": int(scn["scene_id"]),
+                        "reason": scn["reason"],
+                        "description": scn["description"],
+                    })
+            if "frame" in selected:
+                for scn in scene_rows:
+                    fp = scn["frame_path"]
+                    items.append({
+                        "modality": "frame",
+                        "timestamp": float(scn["timestamp"]),
+                        "ref_id": int(scn["id"]),
+                        "scene_id": int(scn["scene_id"]),
+                        "reason": scn["reason"],
+                        "frame_path": fp,
+                        "phash": scn["phash"],
+                        "exists": bool(fp and Path(fp).is_file()),
+                    })
+    finally:
+        conn.close()
+
+    items.sort(
+        key=lambda item: (
+            float(item["timestamp"]),
+            _MODALITY_ORDER[item["modality"]],
+            int(item["ref_id"]),
+        )
+    )
+    total = len(items)
+    if offset > total:
+        raise IndexError_(
+            f"cursor offset {offset} exceeds timeline length {total}",
+            code="index.cursor_stale",
+            fix="restart timeline pagination with `cursor=None`",
+        )
+    page = items[offset : offset + limit]
+    next_offset = offset + len(page)
+    has_more = next_offset < total
+    next_cursor = (
+        _encode_cursor(video_id=row["id"], stamp=stamp, flt=flt, offset=next_offset)
+        if has_more
+        else None
+    )
+    notice = (
+        f"Showing items {offset + 1}-{next_offset} of {total}; "
+        f"pass cursor='{next_cursor}' for the next page."
+        if has_more and page
+        else None
+    )
+
+    return {
+        "video_id": row["id"],
+        "revision_id": row.get("revision_id"),
+        "freshness": freshness,
+        "modalities": selected,
+        "range": {"start": start, "end": end},
+        "total": total,
+        "returned": len(page),
+        "limit": limit,
+        "offset": offset,
+        "has_more": has_more,
+        "truncated": has_more,
+        "next_cursor": next_cursor,
+        "notice": notice,
+        "items": page,
+    }
+
+
+def _dedupe_text_items(items: list[dict[str, Any]], key: str = "text") -> list[dict[str, Any]]:
+    seen: list[str] = []
+    kept: list[dict[str, Any]] = []
+    for item in items:
+        norm = normalize_for_search(str(item.get(key) or ""))
+        if not norm:
+            continue
+        if any(norm == s or norm in s or s in norm for s in seen):
+            continue
+        seen.append(norm)
+        kept.append(item)
+    return kept
+
+
+def summarize_video(
+    video_id: str,
+    detail: Literal["brief", "standard", "detailed"] = "standard",
+    start: float | None = None,
+    end: float | None = None,
+    *,
+    allow_stale: bool = False,
+) -> dict[str, Any]:
+    """Systematically summarize an indexed video (or range) chronologically.
+
+    Unlike `ask_video`, which does top-K query retrieval, this covers the full
+    requested timeline sequentially and falls back deterministically to the index
+    with zero API-key requirement.
+    """
+    from watch_skill.extract.chapters import extract_chapters
+
+    row = _require_indexed_video(video_id)
+    freshness = require_current(video_id, allow_stale=allow_stale)
+    if detail not in _SUMMARY_DETAILS:
+        raise IndexError_(
+            f"unsupported summary detail level: {detail!r}",
+            code="index.invalid_detail",
+            fix="pass detail='brief', 'standard', or 'detailed'",
+        )
+
+    duration = float(row.get("duration_seconds") or 0.0)
+    lo, hi = _validate_range(start, end, duration)
+    span_end = hi if hi < float("inf") else duration
+
+    conn = connect()
+    try:
+        vid = row["id"]
+        segments = [
+            dict(r) for r in conn.execute(
+                "SELECT id, start, end, text FROM segments "
+                "WHERE video_id = ? AND end >= ? AND start <= ? ORDER BY start, id",
+                (vid, lo, hi),
+            ).fetchall()
+        ]
+        scenes = [
+            dict(r) for r in conn.execute(
+                "SELECT id, scene_id, timestamp, frame_path, reason, description "
+                "FROM scenes WHERE video_id = ? AND timestamp BETWEEN ? AND ? "
+                "ORDER BY timestamp, id",
+                (vid, lo, hi),
+            ).fetchall()
+        ]
+        ocr_rows = [
+            dict(r) for r in conn.execute(
+                "SELECT id, timestamp, text, confidence FROM ocr_blocks "
+                "WHERE video_id = ? AND timestamp BETWEEN ? AND ? ORDER BY timestamp, id",
+                (vid, lo, hi),
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+    chapters = [
+        ch for ch in extract_chapters(vid)
+        if ch.end > lo and ch.start < span_end
+    ]
+    if not chapters and span_end > lo:
+        n_bins = 3 if detail == "brief" else (5 if detail == "standard" else 8)
+        step = max(1.0, (span_end - lo) / n_bins)
+        bins: list[tuple[float, float, str, str]] = []
+        cur_t = lo
+        while cur_t < span_end - 1e-6:
+            nxt = min(span_end, cur_t + step)
+            bins.append((round(cur_t, 2), round(nxt, 2), f"Segment {format_time(cur_t)}–{format_time(nxt)}", "span"))
+            cur_t = nxt
+    else:
+        bins = [
+            (round(max(lo, ch.start), 2), round(min(span_end, ch.end), 2), ch.title, ch.title_source)
+            for ch in chapters
+        ] or [(round(lo, 2), round(span_end, 2), row.get("title") or "Full video", "video")]
+
+    quotes_cap = 1 if detail == "brief" else (3 if detail == "standard" else 8)
+    ocr_cap = 1 if detail == "brief" else (3 if detail == "standard" else 6)
+    sections: list[dict[str, Any]] = []
+    evidence: list[dict[str, Any]] = []
+
+    for idx, (sec_start, sec_end, sec_title, sec_source) in enumerate(bins, start=1):
+        sec_segs = [
+            s for s in segments if s["end"] > sec_start and s["start"] < sec_end
+        ]
+        sec_ocr = _dedupe_text_items([
+            o for o in ocr_rows if sec_start - 0.5 <= o["timestamp"] <= sec_end + 0.5
+        ])
+        sec_scenes = [
+            sc for sc in scenes if sec_start - 0.5 <= sc["timestamp"] <= sec_end + 0.5
+        ]
+        key_quotes = [
+            {"timestamp": round(float(s["start"]), 2), "text": s["text"].strip()}
+            for s in sec_segs[:quotes_cap]
+            if s["text"].strip()
+        ]
+        key_ocr = [
+            {"timestamp": round(float(o["timestamp"]), 2), "text": o["text"].strip()}
+            for o in sec_ocr[:ocr_cap]
+            if o["text"].strip()
+        ]
+        key_scenes = [
+            {
+                "timestamp": round(float(sc["timestamp"]), 2),
+                "scene_id": sc["scene_id"],
+                "reason": sc["reason"],
+                "description": sc["description"],
+            }
+            for sc in sec_scenes[: (1 if detail == "brief" else 3)]
+        ]
+        if key_quotes:
+            summary_line = " ".join(q["text"] for q in key_quotes)
+        elif key_scenes and any(sc.get("description") for sc in key_scenes):
+            summary_line = " | ".join(sc["description"] for sc in key_scenes if sc.get("description"))
+        elif key_ocr:
+            summary_line = "On screen: " + "; ".join(o["text"] for o in key_ocr)
+        else:
+            summary_line = "No transcript, scene description, or OCR captured in this interval."
+
+        for q in key_quotes[:2]:
+            evidence.append({"timestamp": q["timestamp"], "modality": "transcript", "text": q["text"]})
+        for o in key_ocr[:2]:
+            evidence.append({"timestamp": o["timestamp"], "modality": "ocr", "text": o["text"]})
+        if not key_quotes and not key_ocr and key_scenes:
+            sc = key_scenes[0]
+            evidence.append({
+                "timestamp": sc["timestamp"],
+                "modality": "scene",
+                "text": sc.get("description") or f"scene {sc['scene_id']} ({sc['reason']})",
+            })
+
+        sections.append({
+            "index": idx,
+            "start": sec_start,
+            "end": sec_end,
+            "title": sec_title,
+            "title_source": sec_source,
+            "summary": summary_line,
+            "quotes": key_quotes,
+            "on_screen_text": key_ocr,
+            "scenes": key_scenes,
+        })
+
+    if detail == "brief" and len(sections) > 5:
+        stride = max(1, len(sections) // 5)
+        sections = sections[::stride][:5]
+
+    unestablished: list[str] = []
+    if not segments:
+        unestablished.append("No indexed spoken transcript in the requested range; spoken content could not be summarized.")
+    if not ocr_rows:
+        unestablished.append("No indexed on-screen OCR in the requested range; visual text may be uncaptured.")
+    if not scenes:
+        unestablished.append("No indexed keyframes in the requested range; visual developments could not be verified.")
+    elif span_end - lo > 0:
+        # Report large blind spots (> max(15s, 20% of span)) between sampled frames.
+        stamps = sorted({lo, *(sc["timestamp"] for sc in scenes), span_end})
+        gap_threshold = max(15.0, 0.25 * (span_end - lo))
+        large_gaps = [
+            f"{format_time(a)}–{format_time(b)}"
+            for a, b in zip(stamps, stamps[1:], strict=False)
+            if (b - a) > gap_threshold
+        ]
+        if large_gaps:
+            unestablished.append(
+                f"Sparse frame sampling across interval(s): {', '.join(large_gaps[:4])}."
+            )
+    if freshness.get("state") != "fresh":
+        unestablished.append(f"Source freshness is `{freshness.get('state')}`.")
+
+    header_title = row.get("title") or row["source"]
+    lines = [
+        f"# Summary ({detail}): {header_title}",
+        f"- **Video:** `{vid}` | **Range:** {format_time(lo)} -> {format_time(span_end)} "
+        f"| **Mode:** offline_index (deterministic, no API key required)",
+        "",
+        "## Key Timeline & Sections",
+    ]
+    for sec in sections:
+        lines.append(
+            f"- **[{format_time(sec['start'])}–{format_time(sec['end'])}] {sec['title']}**: {sec['summary']}"
+        )
+    if unestablished:
+        lines += ["", "## Limitations & Unestablished Aspects"]
+        lines.extend(f"- {note}" for note in unestablished)
+
+    return {
+        "video_id": vid,
+        "title": header_title,
+        "source": row["source"],
+        "detail": detail,
+        "range": {"start": round(lo, 2), "end": round(span_end, 2)},
+        "analysis_mode": "offline_index",
+        "freshness": freshness,
+        "counts": {
+            "segments": len(segments),
+            "scenes": len(scenes),
+            "ocr_blocks": len(ocr_rows),
+            "sections": len(sections),
+        },
+        "sections": sections,
+        "evidence": evidence,
+        "unestablished": unestablished,
+        "summary": "\n".join(lines),
+    }
+
+
+def _extract_tokens(text: str) -> list[str]:
+    tokens = [
+        tok
+        for tok in normalize_for_search(text).split()
+        if len(tok) >= 3 and tok not in _STOPWORDS
+    ]
+    return tokens
+
+
+def compare_videos(
+    video_ids: list[str],
+    criteria: str | None = None,
+    *,
+    allow_stale: bool = False,
+) -> dict[str, Any]:
+    """Compare 2 to 5 explicitly named indexed videos without touching others.
+
+    Never expands the comparison set from the library or triggers re-downloads.
+    """
+    if len(video_ids) < _COMPARE_MIN_VIDEOS or len(video_ids) > _COMPARE_MAX_VIDEOS:
+        raise IndexError_(
+            f"compare_videos requires {_COMPARE_MIN_VIDEOS} to {_COMPARE_MAX_VIDEOS} videos (got {len(video_ids)})",
+            code="index.invalid_compare_count",
+            fix=f"pass between {_COMPARE_MIN_VIDEOS} and {_COMPARE_MAX_VIDEOS} distinct indexed video_ids",
+        )
+
+    resolved_rows: list[dict[str, Any]] = []
+    freshness_by_vid: dict[str, dict[str, Any]] = {}
+    seen_vids: set[str] = set()
+    for raw_id in video_ids:
+        row = _require_indexed_video(raw_id)
+        vid = row["id"]
+        if vid in seen_vids:
+            raise IndexError_(
+                f"duplicate video in comparison set: {raw_id!r} resolved to {vid}",
+                code="index.invalid_compare_count",
+                fix=f"pass {_COMPARE_MIN_VIDEOS} to {_COMPARE_MAX_VIDEOS} distinct videos",
+            )
+        seen_vids.add(vid)
+        freshness_by_vid[vid] = require_current(raw_id, allow_stale=allow_stale)
+        resolved_rows.append(row)
+
+    criteria_tokens = set(_extract_tokens(criteria)) if criteria else set()
+    per_video: dict[str, dict[str, Any]] = {}
+    token_evidence: dict[str, dict[str, list[dict[str, Any]]]] = {}
+
+    conn = connect()
+    try:
+        for row in resolved_rows:
+            vid = row["id"]
+            segs = [
+                dict(r) for r in conn.execute(
+                    "SELECT start, end, text FROM segments WHERE video_id = ? ORDER BY start",
+                    (vid,),
+                ).fetchall()
+            ]
+            ocrs = [
+                dict(r) for r in conn.execute(
+                    "SELECT timestamp, text FROM ocr_blocks WHERE video_id = ? ORDER BY timestamp",
+                    (vid,),
+                ).fetchall()
+            ]
+            scenes = [
+                dict(r) for r in conn.execute(
+                    "SELECT scene_id, timestamp, description, reason "
+                    "FROM scenes WHERE video_id = ? ORDER BY timestamp",
+                    (vid,),
+                ).fetchall()
+            ]
+            notes = [
+                dict(r) for r in conn.execute(
+                    "SELECT kind, text, timestamp FROM notes WHERE video_id = ? ORDER BY weight DESC",
+                    (vid,),
+                ).fetchall()
+            ]
+
+            ev_items: list[dict[str, Any]] = []
+            for s in segs:
+                ev_items.append({"modality": "transcript", "timestamp": float(s["start"]), "text": s["text"]})
+            for o in _dedupe_text_items(ocrs):
+                ev_items.append({"modality": "ocr", "timestamp": float(o["timestamp"]), "text": o["text"]})
+            for sc in scenes:
+                if sc.get("description"):
+                    ev_items.append({"modality": "scene", "timestamp": float(sc["timestamp"]), "text": sc["description"]})
+
+            vid_tokens: set[str] = set()
+            for item in ev_items:
+                toks = set(_extract_tokens(item["text"]))
+                vid_tokens |= toks
+                for tok in toks:
+                    bucket = token_evidence.setdefault(tok, {}).setdefault(vid, [])
+                    if len(bucket) < 2:
+                        bucket.append({
+                            "video_id": vid,
+                            "timestamp": round(item["timestamp"], 2),
+                            "modality": item["modality"],
+                            "excerpt": item["text"][:180],
+                        })
+            for note in notes:
+                toks = set(_extract_tokens(note["text"]))
+                vid_tokens |= toks
+                for tok in toks:
+                    bucket = token_evidence.setdefault(tok, {}).setdefault(vid, [])
+                    if len(bucket) < 2 and note["timestamp"] is not None:
+                        bucket.append({
+                            "video_id": vid,
+                            "timestamp": round(float(note["timestamp"]), 2),
+                            "modality": f"note:{note['kind']}",
+                            "excerpt": note["text"][:180],
+                        })
+
+            criteria_hits = [
+                item for item in ev_items
+                if criteria_tokens and (set(_extract_tokens(item["text"])) & criteria_tokens)
+            ]
+            per_video[vid] = {
+                "video_id": vid,
+                "title": row.get("title") or row["source"],
+                "source": row["source"],
+                "duration_seconds": float(row.get("duration_seconds") or 0.0),
+                "transcript_source": row.get("transcript_source"),
+                "counts": {"segments": len(segs), "frames": len(scenes), "ocr": len(ocrs)},
+                "freshness": freshness_by_vid[vid],
+                "tokens": vid_tokens,
+                "evidence_items": ev_items,
+                "criteria_hits": criteria_hits,
+            }
+    finally:
+        conn.close()
+
+    ordered_vids = [r["id"] for r in resolved_rows]
+    # Shared concepts appearing in >= 2 compared videos; prioritize criteria matches when specified.
+    shared_candidates: list[tuple[int, int, str]] = []
+    for tok, vid_map in token_evidence.items():
+        if len(vid_map) < 2:
+            continue
+        criteria_bonus = 1 if tok in criteria_tokens else 0
+        shared_candidates.append((criteria_bonus, len(vid_map), tok))
+    shared_candidates.sort(key=lambda x: (-x[0], -x[1], x[2]))
+
+    similarities: list[dict[str, Any]] = []
+    used_sim_excerpts: set[tuple[str, str]] = set()
+    for _, _, tok in shared_candidates:
+        if len(similarities) >= 10:
+            break
+        ev_list: list[dict[str, Any]] = []
+        for vid in ordered_vids:
+            for cit in token_evidence[tok].get(vid, []):
+                sig = (vid, cit["excerpt"][:80])
+                if sig not in used_sim_excerpts:
+                    used_sim_excerpts.add(sig)
+                    ev_list.append(cit)
+                    break
+        if len({c["video_id"] for c in ev_list}) >= 2:
+            similarities.append({"topic": tok, "videos": [c["video_id"] for c in ev_list], "evidence": ev_list})
+
+    unique_per_video: dict[str, list[dict[str, Any]]] = {}
+    for vid in ordered_vids:
+        other_tokens = set().union(*(per_video[o]["tokens"] for o in ordered_vids if o != vid))
+        distinctive: list[dict[str, Any]] = []
+        source_pool = per_video[vid]["criteria_hits"] if criteria_tokens else per_video[vid]["evidence_items"]
+        if criteria_tokens and not source_pool:
+            source_pool = per_video[vid]["evidence_items"]
+        for item in source_pool:
+            item_toks = set(_extract_tokens(item["text"]))
+            unique_toks = sorted(item_toks - other_tokens)
+            if unique_toks:
+                distinctive.append({
+                    "timestamp": round(float(item["timestamp"]), 2),
+                    "modality": item["modality"],
+                    "excerpt": item["text"][:180],
+                    "distinctive_terms": unique_toks[:5],
+                })
+            if len(distinctive) >= 5:
+                break
+        unique_per_video[vid] = distinctive
+
+    differences: list[dict[str, Any]] = []
+    durations = [(vid, per_video[vid]["duration_seconds"]) for vid in ordered_vids]
+    min_v, min_d = min(durations, key=lambda x: x[1])
+    max_v, max_d = max(durations, key=lambda x: x[1])
+    if max_d - min_d >= 1.0:
+        differences.append({
+            "aspect": "duration",
+            "summary": f"Longest video `{max_v}` ({max_d:.1f}s) vs shortest `{min_v}` ({min_d:.1f}s).",
+            "evidence": [
+                {"video_id": max_v, "timestamp": 0.0, "detail": f"duration {max_d:.1f}s"},
+                {"video_id": min_v, "timestamp": 0.0, "detail": f"duration {min_d:.1f}s"},
+            ],
+        })
+    for vid in ordered_vids:
+        uniq = unique_per_video[vid]
+        if uniq:
+            first = uniq[0]
+            differences.append({
+                "aspect": "unique_content",
+                "summary": f"`{vid}` uniquely covers: {first['excerpt']}",
+                "evidence": [{
+                    "video_id": vid,
+                    "timestamp": first["timestamp"],
+                    "modality": first["modality"],
+                    "excerpt": first["excerpt"],
+                }],
+            })
+
+    insufficient_evidence: list[str] = []
+    for vid in ordered_vids:
+        info = per_video[vid]
+        if info["counts"]["segments"] == 0:
+            insufficient_evidence.append(f"`{vid}` has no indexed spoken transcript.")
+        if info["counts"]["ocr"] == 0:
+            insufficient_evidence.append(f"`{vid}` has no indexed OCR blocks.")
+        if criteria_tokens and not info["criteria_hits"]:
+            insufficient_evidence.append(
+                f"No indexed transcript/OCR/scene evidence in `{vid}` matched criteria {criteria!r}."
+            )
+    if not similarities:
+        insufficient_evidence.append(
+            "No overlapping indexed transcript/OCR terms were found across two or more compared videos."
+        )
+
+    summary_videos = [
+        {k: v for k, v in per_video[vid].items() if k not in ("tokens", "evidence_items", "criteria_hits")}
+        for vid in ordered_vids
+    ]
+
+    lines = [
+        f"# Video Comparison ({len(ordered_vids)} videos)",
+        f"- **Criteria:** {criteria or 'general'} | **Mode:** offline_index",
+        "",
+        "## Compared Videos",
+    ]
+    for sv in summary_videos:
+        lines.append(
+            f"- `{sv['video_id']}` — {sv['title']} ({format_time(sv['duration_seconds'])}, "
+            f"transcript: {sv['transcript_source']}, ocr: {sv['counts']['ocr']}, frames: {sv['counts']['frames']})"
+        )
+    if similarities:
+        lines += ["", "## Similarities"]
+        for sim in similarities[:5]:
+            cits = "; ".join(f"`{c['video_id']}` @ {format_time(c['timestamp'])}" for c in sim["evidence"])
+            lines.append(f"- Shared topic `{sim['topic']}` ({cits})")
+    if differences:
+        lines += ["", "## Differences"]
+        for diff in differences[:6]:
+            lines.append(f"- {diff['summary']}")
+    if insufficient_evidence:
+        lines += ["", "## Insufficient Evidence"]
+        for gap in insufficient_evidence:
+            lines.append(f"- {gap}")
+
+    return {
+        "video_ids": ordered_vids,
+        "criteria": criteria,
+        "analysis_mode": "offline_index",
+        "videos": summary_videos,
+        "similarities": similarities,
+        "differences": differences,
+        "unique_per_video": unique_per_video,
+        "insufficient_evidence": insufficient_evidence,
+        "report": "\n".join(lines),
+    }

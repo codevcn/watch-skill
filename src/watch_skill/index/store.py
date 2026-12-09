@@ -113,17 +113,27 @@ def _rollback_frames(dest: Path, previous: Path | None) -> None:
 
 
 def _insert_video(conn: sqlite3.Connection, result: WatchResult, video_id: str, frames_dir: Path) -> None:
+    import json as _json  # noqa: PLC0415
+
     info = result.acquisition.info
     revision = result.acquisition.revision
+    coverage_obj = getattr(result.perception, "coverage", None) if result.perception else None
+    coverage_json = _json.dumps(coverage_obj, ensure_ascii=False) if coverage_obj is not None else None
     conn.execute(
         """
         INSERT INTO videos (id, source, title, uploader, duration_seconds, width,
-                            height, transcript_source, frames_dir,
+                            height, fps, codec, coverage_json,
+                            transcript_source, frames_dir,
                             asset_id, revision_id, content_digest)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             title=excluded.title, uploader=excluded.uploader,
             duration_seconds=excluded.duration_seconds,
+            width=excluded.width,
+            height=excluded.height,
+            fps=excluded.fps,
+            codec=excluded.codec,
+            coverage_json=excluded.coverage_json,
             transcript_source=excluded.transcript_source,
             frames_dir=excluded.frames_dir,
             asset_id=excluded.asset_id,
@@ -135,6 +145,7 @@ def _insert_video(conn: sqlite3.Connection, result: WatchResult, video_id: str, 
         (
             video_id, result.acquisition.source, info.get("title"), info.get("uploader"),
             result.metadata.duration_seconds, result.metadata.width, result.metadata.height,
+            result.metadata.fps, result.metadata.codec, coverage_json,
             result.transcript.source, str(frames_dir),
             revision.asset_id if revision else None,
             revision.revision_id if revision else None,

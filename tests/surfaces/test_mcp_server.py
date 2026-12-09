@@ -25,13 +25,20 @@ def _call(tool: str, **kwargs):
 def test_tools_are_registered() -> None:
     async def _list():
         async with Client(mcp) as client:
-            return {t.name for t in await client.list_tools()}
+            tools = await client.list_tools()
+            resources = await client.list_resources()
+            prompts = await client.list_prompts()
+            return {t.name for t in tools}, resources, prompts
 
-    names = asyncio.run(_list())
-    expected_m1 = {
+    names, resources, prompts = asyncio.run(_list())
+    expected_23 = {
         "watch_video",
         "ask_video",
         "get_moment",
+        "get_video_info",
+        "get_timeline",
+        "summarize_video",
+        "compare_videos",
         "search_videos",
         "list_videos",
         "watch_batch",
@@ -49,7 +56,10 @@ def test_tools_are_registered() -> None:
         "cancel_job",
         "doctor",
     }
-    assert names == expected_m1
+    assert len(names) == 23
+    assert names == expected_23
+    assert resources == []
+    assert prompts == []
 
 
 def test_docs_state_the_real_tool_count() -> None:
@@ -286,4 +296,64 @@ def test_get_moment_forwards_max_frames_and_returns_structured_errors(
     )
     assert bad_mf["error"] == "index.invalid_max_frames"
     assert bad_mf["fix"]
+
+
+def test_doctor_defaults_to_diagnostic_only(monkeypatch) -> None:
+    from watch_skill.health.doctor import CheckResult, DoctorReport
+
+    seen: dict[str, object] = {}
+
+    def fake_run_doctor(*, fix: bool = False):
+        seen["fix"] = fix
+        return DoctorReport(checks=[CheckResult("ffmpeg", "ok", "present")])
+
+    monkeypatch.setattr("watch_skill.health.doctor.run_doctor", fake_run_doctor)
+    import json as _json
+
+    out = _json.loads(_call("doctor").content[0].text)
+    assert seen["fix"] is False
+    assert out["ok"] is True
+
+
+def test_new_v2_video_tools_end_to_end(sample_video: Path, tmp_path: Path, monkeypatch) -> None:
+    import json as _json
+    import shutil
+
+    monkeypatch.setenv("WATCHSKILL_OCR_ENABLED", "false")
+    monkeypatch.setenv("WATCHSKILL_LOCAL_WHISPER_ENABLED", "false")
+    from watch_skill.config import reset_settings
+
+    reset_settings()
+    second = tmp_path / "second clip.mp4"
+    shutil.copy2(sample_video, second)
+
+    res1 = _call("watch_video", source=str(sample_video), budget=6)
+    vid1 = res1.content[0].text.split("video_id: ", 1)[1].splitlines()[0].strip()
+
+    # Copy with slight trailing byte difference so it becomes a distinct content revision.
+    with second.open("ab") as fh:
+        fh.write(b"\x00")
+    res2 = _call("watch_video", source=str(second), budget=6)
+    vid2 = res2.content[0].text.split("video_id: ", 1)[1].splitlines()[0].strip()
+
+    info = _json.loads(_call("get_video_info", video_id=vid1).content[0].text)
+    assert info["video_id"] == vid1
+    assert info["resolution"]["width"] == 320
+    assert info["freshness"]["state"] == "fresh"
+
+    tl_page1 = _json.loads(_call("get_timeline", video_id=vid1, modalities=["frame"], limit=2).content[0].text)
+    assert tl_page1["returned"] == 2
+    assert tl_page1["has_more"] is True
+    tl_page2 = _json.loads(
+        _call("get_timeline", video_id=vid1, modalities=["frame"], limit=2, cursor=tl_page1["next_cursor"]).content[0].text
+    )
+    assert tl_page2["items"]
+
+    summary = _json.loads(_call("summarize_video", video_id=vid1, detail="brief").content[0].text)
+    assert summary["analysis_mode"] == "offline_index"
+    assert summary["sections"]
+
+    comparison = _json.loads(_call("compare_videos", video_ids=[vid1, vid2], criteria="resolution").content[0].text)
+    assert comparison["video_ids"] == [vid1, vid2]
+    assert comparison["report"]
 

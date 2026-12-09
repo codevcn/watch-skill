@@ -540,6 +540,221 @@ def moment_cmd(
 
 
 @app.command()
+def info(
+    video: str = typer.Argument(..., help="video_id or original source URL/path."),
+    json_output: bool = typer.Option(False, "--json", help="Output as JSON for AI agents."),
+) -> None:
+    """Inspect stored metadata, resolution, FPS, codec, coverage, and freshness."""
+    from watch_skill.errors import WatchSkillError
+    from watch_skill.index import get_video_info
+    from watch_skill.perceive.budget import format_time
+    from watch_skill.surfaces.cli.envelope import OutputEnvelope, emit_json, emit_json_error
+
+    try:
+        data = get_video_info(video)
+    except WatchSkillError as exc:
+        if json_output:
+            emit_json_error(
+                command="info",
+                code=exc.code,
+                message=str(exc),
+                fix=getattr(exc, "fix", None),
+                details=exc.details,
+            )
+            raise typer.Exit(code=1) from None
+        print(json.dumps(exc.to_dict(), indent=2))
+        raise typer.Exit(code=1) from None
+
+    if json_output:
+        emit_json(OutputEnvelope(
+            schema_version="1.0",
+            ok=True,
+            command="info",
+            video_id=data["video_id"],
+            answer=None,
+            confidence=None,
+            evidence=[],
+            frame_paths=[],
+            data=data,
+        ))
+        return
+
+    res = data["resolution"]
+    print(f"# {data.get('title') or data['source']} ({data['video_id']})")
+    print(
+        f"- Duration: {format_time(data['duration_seconds'])} | "
+        f"Resolution: {res['width']}x{res['height']} | "
+        f"FPS: {data.get('fps')} | Codec: {data.get('codec')}"
+    )
+    print(
+        f"- Transcript: {data['transcript']['source']} ({data['transcript']['segment_count']} segments) | "
+        f"OCR: {data['ocr']['block_count']} blocks | Frames: {data['frames']['count']}"
+    )
+    print(f"- Freshness: {data['freshness']['state']} | Coverage: {data['coverage'].get('status')}")
+    for lim in data["limitations"]:
+        print(f"- Limitation: {lim}")
+
+
+@app.command()
+def timeline(
+    video: str = typer.Argument(..., help="video_id or original source URL/path."),
+    start: str | None = typer.Option(None, "--start", help="SS, MM:SS, or HH:MM:SS."),
+    end: str | None = typer.Option(None, "--end", help="SS, MM:SS, or HH:MM:SS."),
+    modality: list[str] = typer.Option(
+        None, "--modality", "-m",
+        help="Filter modality (transcript | ocr | scene | frame). Repeatable.",
+    ),
+    limit: int = typer.Option(50, "--limit", help="Max items per page (1-200)."),
+    cursor: str | None = typer.Option(None, "--cursor", help="Pagination cursor."),
+    json_output: bool = typer.Option(False, "--json", help="Output as JSON for AI agents."),
+) -> None:
+    """Inspect chronological timeline events from the persistent index."""
+    from watch_skill.errors import WatchSkillError
+    from watch_skill.index import get_timeline
+    from watch_skill.perceive.budget import format_time, parse_time
+    from watch_skill.surfaces.cli.envelope import OutputEnvelope, emit_json, emit_json_error
+
+    try:
+        s_val = parse_time(start) if start is not None else None
+        e_val = parse_time(end) if end is not None else None
+        data = get_timeline(
+            video,
+            start=s_val,
+            end=e_val,
+            modalities=list(modality) if modality else None,
+            limit=limit,
+            cursor=cursor,
+        )
+    except (WatchSkillError, ValueError) as exc:
+        code = getattr(exc, "code", "index.invalid_range")
+        fix = getattr(exc, "fix", "pass valid timestamps (SS, MM:SS, or HH:MM:SS)")
+        details = getattr(exc, "details", {})
+        if json_output:
+            emit_json_error(
+                command="timeline", code=code, message=str(exc), fix=fix, details=details,
+            )
+            raise typer.Exit(code=1) from None
+        print(json.dumps({"error": code, "message": str(exc), "fix": fix}, indent=2))
+        raise typer.Exit(code=1) from None
+
+    if json_output:
+        emit_json(OutputEnvelope(
+            schema_version="1.0",
+            ok=True,
+            command="timeline",
+            video_id=data["video_id"],
+            answer=None,
+            confidence=None,
+            evidence=data["items"],
+            frame_paths=[],
+            data=data,
+        ))
+        return
+
+    print(
+        f"# Timeline {data['video_id']} ({data['returned']}/{data['total']} items, "
+        f"modalities={','.join(data['modalities'])})"
+    )
+    for item in data["items"]:
+        stamp = format_time(item["timestamp"])
+        mod = item["modality"]
+        text = item.get("text") or item.get("description") or item.get("frame_path") or item.get("reason") or ""
+        print(f"- [{stamp}] ({mod}) {text}")
+    if data.get("has_more"):
+        print(f"\nMore items remain. Pass `--cursor {data['next_cursor']}`")
+
+
+@app.command()
+def summarize(
+    video: str = typer.Argument(..., help="video_id or original source URL/path."),
+    detail: str = typer.Option("standard", "--detail", help="brief | standard | detailed."),
+    start: str | None = typer.Option(None, "--start", help="SS, MM:SS, or HH:MM:SS."),
+    end: str | None = typer.Option(None, "--end", help="SS, MM:SS, or HH:MM:SS."),
+    json_output: bool = typer.Option(False, "--json", help="Output as JSON for AI agents."),
+) -> None:
+    """Chronologically summarize an indexed video or time span."""
+    from watch_skill.errors import WatchSkillError
+    from watch_skill.index import summarize_video
+    from watch_skill.perceive.budget import parse_time
+    from watch_skill.surfaces.cli.envelope import OutputEnvelope, emit_json, emit_json_error
+
+    try:
+        s_val = parse_time(start) if start is not None else None
+        e_val = parse_time(end) if end is not None else None
+        data = summarize_video(video, detail=detail, start=s_val, end=e_val)  # type: ignore[arg-type]
+    except (WatchSkillError, ValueError) as exc:
+        code = getattr(exc, "code", "index.invalid_range")
+        fix = getattr(exc, "fix", "pass valid detail/timestamps")
+        details = getattr(exc, "details", {})
+        if json_output:
+            emit_json_error(
+                command="summarize", code=code, message=str(exc), fix=fix, details=details,
+            )
+            raise typer.Exit(code=1) from None
+        print(json.dumps({"error": code, "message": str(exc), "fix": fix}, indent=2))
+        raise typer.Exit(code=1) from None
+
+    if json_output:
+        emit_json(OutputEnvelope(
+            schema_version="1.0",
+            ok=True,
+            command="summarize",
+            video_id=data["video_id"],
+            answer=data["summary"],
+            confidence=None,
+            evidence=data["evidence"],
+            frame_paths=[],
+            data=data,
+        ))
+        return
+
+    print(data["summary"])
+
+
+@app.command()
+def compare(
+    video_ids: list[str] = typer.Argument(..., help="2 to 5 indexed video_ids/sources."),
+    criteria: str | None = typer.Option(None, "--criteria", help="Focus comparison aspect."),
+    json_output: bool = typer.Option(False, "--json", help="Output as JSON for AI agents."),
+) -> None:
+    """Compare 2 to 5 indexed videos side-by-side with timestamped evidence."""
+    from watch_skill.errors import WatchSkillError
+    from watch_skill.index import compare_videos
+    from watch_skill.surfaces.cli.envelope import OutputEnvelope, emit_json, emit_json_error
+
+    try:
+        data = compare_videos(video_ids, criteria=criteria)
+    except WatchSkillError as exc:
+        if json_output:
+            emit_json_error(
+                command="compare",
+                code=exc.code,
+                message=str(exc),
+                fix=getattr(exc, "fix", None),
+                details=exc.details,
+            )
+            raise typer.Exit(code=1) from None
+        print(json.dumps(exc.to_dict(), indent=2))
+        raise typer.Exit(code=1) from None
+
+    if json_output:
+        emit_json(OutputEnvelope(
+            schema_version="1.0",
+            ok=True,
+            command="compare",
+            video_id=None,
+            answer=data["report"],
+            confidence=None,
+            evidence=[],
+            frame_paths=[],
+            data=data,
+        ))
+        return
+
+    print(data["report"])
+
+
+@app.command()
 def freshness(
     video: str = typer.Argument(..., help="video_id or the original source URL/path."),
 ) -> None:

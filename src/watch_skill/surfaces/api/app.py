@@ -15,7 +15,7 @@ from __future__ import annotations
 import base64
 import secrets
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -39,8 +39,10 @@ def _http_error(exc: WatchSkillError) -> HTTPException:
     """Map a structured engine error onto an HTTP status, body preserved."""
     prefix = exc.code.split(".", 1)[0]
     status = _HTTP_STATUS_BY_PREFIX.get(prefix, 500)
-    if exc.code.endswith((".not_found", ".unknown_video")):
+    if exc.code.endswith((".not_found", ".unknown_video", ".video_not_found")):
         status = 404
+    elif ".invalid_" in exc.code or exc.code.endswith(".cursor_stale"):
+        status = 422
     return HTTPException(status_code=status, detail=exc.to_dict())
 
 
@@ -104,6 +106,49 @@ class LibraryAskRequest(BaseModel):
     k_videos: int = Field(default=5, ge=1, le=20, description="How many videos to consult.")
 
 
+class SummarizeRequest(BaseModel):
+    """POST /v1/videos/{video}/summarize body."""
+
+    detail: Literal["brief", "standard", "detailed"] = "standard"
+    start: float | None = None
+    end: float | None = None
+
+
+class CompareRequest(BaseModel):
+    """POST /v1/videos/compare body."""
+
+    video_ids: list[str] = Field(description="2 to 5 indexed video IDs to compare.")
+    criteria: str | None = None
+
+
+class BatchRequest(BaseModel):
+    """POST /v1/batch body."""
+
+    sources: list[str]
+    limit: int = Field(default=20, ge=1, le=50)
+
+
+class ViewerRequest(BaseModel):
+    """POST /v1/videos/{video}/viewer body."""
+
+    out_path: str | None = None
+
+
+class HookRequest(BaseModel):
+    """POST /v1/videos/{video}/hook body."""
+
+    seconds: float = Field(default=15.0, gt=0, le=300)
+
+
+class LessonRequest(BaseModel):
+    """POST /v1/videos/{video}/lessons body."""
+
+    question: str
+    wrong_answer: str
+    correction: str
+    session_id: str | None = None
+
+
 def create_app() -> FastAPI:
     """Build the FastAPI app (separate factory so tests get fresh instances)."""
     app = FastAPI(
@@ -119,8 +164,8 @@ def create_app() -> FastAPI:
         return {"status": "ok", "version": __version__}
 
     @app.post("/v1/doctor", tags=["system"])
-    def doctor(fix: bool = Query(default=True)) -> dict[str, Any]:
-        """Full dependency check; auto-remediates fixable issues when fix=true."""
+    def doctor(fix: bool = Query(default=False)) -> dict[str, Any]:
+        """Full dependency check; read-only by default unless fix=true."""
         from watch_skill.health.doctor import run_doctor
 
         return run_doctor(fix=fix).to_dict()
@@ -302,6 +347,146 @@ def create_app() -> FastAPI:
         from watch_skill.library import library_overview as run
 
         return run()
+
+    @app.get("/v1/stats", tags=["system"])
+    def stats() -> dict[str, Any]:
+        """Token-savings meter and index statistics."""
+        from watch_skill.answer.cache import lifetime_stats
+
+        return lifetime_stats()
+
+    @app.post("/v1/batch", tags=["video"])
+    def watch_batch(req: BatchRequest) -> dict[str, Any]:
+        """Watch and index a folder, playlist URL, or list of sources."""
+        from watch_skill.batch import watch_batch as run
+
+        try:
+            return run(req.sources, limit=req.limit).to_dict()
+        except WatchSkillError as exc:
+            raise _http_error(exc) from exc
+
+    @app.post("/v1/videos/compare", tags=["video"])
+    def compare_videos_endpoint(req: CompareRequest) -> dict[str, Any]:
+        """Compare 2 to 5 explicitly specified indexed videos."""
+        from watch_skill.index import compare_videos as _compare
+
+        try:
+            return _compare(req.video_ids, criteria=req.criteria)
+        except WatchSkillError as exc:
+            raise _http_error(exc) from exc
+
+    @app.get("/v1/videos/{video}", tags=["video"])
+    def get_video_info_endpoint(video: str) -> dict[str, Any]:
+        """Inspect stored video metadata, coverage, freshness, and storage."""
+        from watch_skill.index import get_video_info as _info
+
+        try:
+            return _info(video)
+        except WatchSkillError as exc:
+            raise _http_error(exc) from exc
+
+    @app.get("/v1/videos/{video}/timeline", tags=["video"])
+    def get_timeline_endpoint(
+        video: str,
+        start: float | None = Query(default=None),
+        end: float | None = Query(default=None),
+        modalities: list[str] | None = Query(default=None),
+        limit: int = Query(default=50),
+        cursor: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """Paginated chronological timeline over transcript, ocr, scene, and frame metadata."""
+        from watch_skill.index import get_timeline as _timeline
+
+        try:
+            return _timeline(
+                video,
+                start=start,
+                end=end,
+                modalities=modalities,
+                limit=limit,
+                cursor=cursor,
+            )
+        except WatchSkillError as exc:
+            raise _http_error(exc) from exc
+
+    @app.post("/v1/videos/{video}/summarize", tags=["video"])
+    def summarize_video_endpoint(
+        video: str, req: SummarizeRequest | None = None
+    ) -> dict[str, Any]:
+        """Systematically summarize an indexed video (or range) chronologically."""
+        from watch_skill.index import summarize_video as _summarize
+
+        body = req or SummarizeRequest()
+        try:
+            return _summarize(video, detail=body.detail, start=body.start, end=body.end)
+        except WatchSkillError as exc:
+            raise _http_error(exc) from exc
+
+    @app.post("/v1/videos/{video}/viewer", tags=["video"])
+    def generate_viewer_endpoint(
+        video: str, req: ViewerRequest | None = None
+    ) -> dict[str, Any]:
+        """Render a standalone offline HTML viewer for an analyzed video."""
+        from watch_skill.viewer import generate_viewer as _viewer
+
+        body = req or ViewerRequest()
+        try:
+            path = _viewer(video, out_path=body.out_path)
+        except WatchSkillError as exc:
+            raise _http_error(exc) from exc
+        return {"video_id": video, "viewer_path": str(path)}
+
+    @app.get("/v1/videos/{video}/chapters", tags=["extract"])
+    def extract_chapters_endpoint(video: str) -> list[dict[str, Any]]:
+        """Segment an indexed video into titled chapters."""
+        from watch_skill.extract import extract_chapters as _chapters
+
+        try:
+            return [c.to_dict() for c in _chapters(video)]
+        except WatchSkillError as exc:
+            raise _http_error(exc) from exc
+
+    @app.get("/v1/videos/{video}/bug-report", tags=["extract"])
+    def extract_bug_report_endpoint(
+        video: str, min_severity: int = Query(default=3, ge=1, le=5)
+    ) -> dict[str, Any]:
+        """Locate the earliest on-screen error in an indexed screen recording."""
+        from watch_skill.extract import extract_bug_report as _bug
+
+        try:
+            return _bug(video, min_severity=min_severity).to_dict()
+        except WatchSkillError as exc:
+            raise _http_error(exc) from exc
+
+    @app.post("/v1/videos/{video}/hook", tags=["extract"])
+    def analyze_hook_endpoint(
+        video: str, req: HookRequest | None = None
+    ) -> dict[str, Any]:
+        """Score the opening seconds of an indexed video."""
+        from watch_skill.extract import analyze_hook as _hook
+
+        body = req or HookRequest()
+        try:
+            return _hook(video, window_seconds=body.seconds).to_dict()
+        except WatchSkillError as exc:
+            raise _http_error(exc) from exc
+
+    @app.post("/v1/videos/{video}/lessons", tags=["lessons"])
+    def report_mistake_endpoint(video: str, req: LessonRequest) -> dict[str, Any]:
+        """Record a mistake and correction lesson locally."""
+        from watch_skill.lessons import report_mistake as _report
+
+        try:
+            return _report(
+                video,
+                req.question,
+                req.wrong_answer,
+                req.correction,
+                agent="rest",
+                session_id=req.session_id,
+            )
+        except WatchSkillError as exc:
+            raise _http_error(exc) from exc
 
     return app
 

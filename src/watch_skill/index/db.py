@@ -408,6 +408,12 @@ MIGRATIONS: list[Migration] = [
     """
     ALTER TABLE answers ADD COLUMN engine_schema TEXT;
     """,
+    # v11 — stream metadata (fps, codec) and perception sampling coverage.
+    """
+    ALTER TABLE videos ADD COLUMN fps REAL;
+    ALTER TABLE videos ADD COLUMN codec TEXT;
+    ALTER TABLE videos ADD COLUMN coverage_json TEXT;
+    """,
 ]
 
 

@@ -15,4 +15,33 @@ try:
 except PackageNotFoundError:  # running from a source tree with no install
     __version__ = "0.0.0+unknown"
 
-__all__ = ["__version__"]
+__all__ = [
+    "__version__",
+    "ask_video",
+    "compare_videos",
+    "get_moment",
+    "get_timeline",
+    "get_video_info",
+    "summarize_video",
+    "watch_video",
+]
+
+
+def __getattr__(name: str):
+    """Lazy-export the core Python SDK entry points without eager native imports."""
+    if name == "watch_video":
+        from watch_skill.watch import watch
+
+        return watch
+    if name in {
+        "ask_video",
+        "compare_videos",
+        "get_moment",
+        "get_timeline",
+        "get_video_info",
+        "summarize_video",
+    }:
+        import watch_skill.index as idx
+
+        return getattr(idx, name)
+    raise AttributeError(f"module 'watch_skill' has no attribute {name!r}")

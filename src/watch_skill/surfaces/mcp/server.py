@@ -10,7 +10,7 @@ import os
 import sys
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 from fastmcp import Context, FastMCP
@@ -35,11 +35,13 @@ mcp = FastMCP(
     # place.
     version=__version__,
     instructions=(
-        "Give this agent a video input. watch_video analyzes + indexes any "
-        "source (URL, direct media, HLS/DASH, local file); ask_video answers "
-        "follow-ups from the persistent index without re-processing; "
-        "get_moment zooms into a timestamp; search_videos spans every video "
-        "ever analyzed. Errors carry {error, message, fix} — act on `fix`."
+        "AI Video Analysis Engine. Use watch_video to analyze + index any video "
+        "source (URL, stream, or local file); get_video_info inspects metadata and "
+        "coverage; get_timeline reads paginated transcript/ocr/scene/frame history; "
+        "summarize_video builds a structured chronological summary; compare_videos "
+        "compares 2-5 indexed videos; ask_video answers targeted follow-ups; "
+        "get_moment inspects dense frames around one timestamp. Errors carry "
+        "{error, message, fix} — act on `fix`."
     ),
 )
 
@@ -594,14 +596,91 @@ def execution_plan(frames: int = 0, tier: str = "strong") -> str:
 
 
 @mcp.tool
-def doctor() -> str:
-    """Run this when ANY other tool fails with a dependency/download error, or
-    on first use. Checks AND self-heals: installs missing ffmpeg/yt-dlp,
-    updates a stale yt-dlp, verifies disk space, GPU, and API keys. Each
-    failing check includes a `fix` you can act on."""
+def get_video_info(video_id: str) -> str:
+    """Inspect an indexed video's stored metadata, resolution, FPS, codec,
+    transcript/OCR counts, revision, freshness, sampling coverage, storage size,
+    and limitations — without re-downloading or re-analyzing the video."""
+    from watch_skill.index import get_video_info as _get_info
+
+    try:
+        payload = _get_info(video_id)
+    except WatchSkillError as exc:
+        return _error_payload(exc)
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+@mcp.tool
+def get_timeline(
+    video_id: str,
+    start: float | None = None,
+    end: float | None = None,
+    modalities: list[str] | None = None,
+    limit: int = 50,
+    cursor: str | None = None,
+) -> str:
+    """Read chronologically ordered timeline records (`transcript`, `ocr`,
+    `scene`, `frame` path metadata — never inline images or LLM calls) with
+    optional time bounds and revision-bound cursor pagination (max 200 items)."""
+    from watch_skill.index import get_timeline as _get_timeline
+
+    try:
+        payload = _get_timeline(
+            video_id,
+            start=start,
+            end=end,
+            modalities=modalities,
+            limit=limit,
+            cursor=cursor,
+        )
+    except WatchSkillError as exc:
+        return _error_payload(exc)
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+@mcp.tool
+def summarize_video(
+    video_id: str,
+    detail: Literal["brief", "standard", "detailed"] = "standard",
+    start: float | None = None,
+    end: float | None = None,
+) -> str:
+    """Systematically summarize an indexed video (or `[start, end]` span) in
+    chronological sections with timestamps, grounded evidence, analysis mode,
+    and explicit unestablished gaps — works offline from the index alone."""
+    from watch_skill.index import summarize_video as _summarize
+
+    try:
+        payload = _summarize(video_id, detail=detail, start=start, end=end)
+    except WatchSkillError as exc:
+        return _error_payload(exc)
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+@mcp.tool
+def compare_videos(
+    video_ids: list[str],
+    criteria: str | None = None,
+) -> str:
+    """Compare 2 to 5 explicitly named indexed videos without pulling in extra
+    library videos or re-downloading media. Returns similarities, differences,
+    unique highlights per video, timestamped citations, and insufficient-evidence gaps."""
+    from watch_skill.index import compare_videos as _compare
+
+    try:
+        payload = _compare(video_ids, criteria=criteria)
+    except WatchSkillError as exc:
+        return _error_payload(exc)
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+@mcp.tool
+def doctor(fix: bool = False) -> str:
+    """Check runtime dependencies (ffmpeg, ffprobe, yt-dlp, OCR, GPU, disk,
+    API keys). Read-only diagnostic by default; pass fix=true only when you
+    explicitly want Watch Skill to install or update missing binaries."""
     from watch_skill.health.doctor import run_doctor
 
-    return json.dumps(run_doctor(fix=True).to_dict(), indent=2)
+    return json.dumps(run_doctor(fix=fix).to_dict(), indent=2)
 
 
 def _warm_native_imports() -> None:
