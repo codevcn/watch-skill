@@ -78,6 +78,21 @@ MIGRATIONS: list[Migration] = [
         SELECT RAISE(ABORT, 'jobs.terminal_state_is_final');
     END;
     """,
+    # v2 — settle pre-v2.0 queued/running/cancelling `finalize_live` rows into a
+    # structured terminal failure rather than leaving zombie rows in upgraded dbs.
+    """
+    UPDATE jobs
+       SET state = 'failed',
+           finished_at = COALESCE(finished_at, strftime('%s', 'now')),
+           lease_owner = NULL,
+           lease_expires_at = NULL,
+           error_json = COALESCE(
+               error_json,
+               '{"error":"jobs.legacy_removed","message":"live sessions were removed in Watch Skill 2.0","fix":"record to a video file and index it with watch_video instead"}'
+           )
+     WHERE kind = 'finalize_live'
+       AND state IN ('queued', 'running', 'cancelling');
+    """,
 ]
 
 

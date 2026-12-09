@@ -942,10 +942,16 @@ def stats(
 ) -> None:
     """Lifetime token savings and answer counts."""
     if disk:
-        from watch_skill.index.usage import index_usage, render_usage
+        from watch_skill.index.usage import full_storage_usage, index_usage, render_usage
 
         usage = index_usage(top=top if top > 0 else None)
-        print(json.dumps(usage.to_dict(), indent=2) if as_json else render_usage(usage))
+        storage = full_storage_usage()
+        if as_json:
+            payload = usage.to_dict()
+            payload["storage"] = storage.to_dict()
+            print(json.dumps(payload, indent=2))
+        else:
+            print(render_usage(usage, storage=storage))
         return
 
     from watch_skill.answer.cache import lifetime_stats
@@ -1607,43 +1613,98 @@ def clean(
     cache: bool = typer.Option(False, "--cache", help="Evict the download cache to its size cap."),
     all_cache: bool = typer.Option(False, "--all-cache", help="Empty the download cache entirely."),
     orphans: bool = typer.Option(False, "--orphans", help="Remove frame dirs for de-indexed videos."),
+    tmp: bool = typer.Option(False, "--tmp", help="Clean expired temp files and interrupted deletions."),
     cache_answers: bool = typer.Option(
         False, "--cache-answers", help="Clear the semantic answer cache."
     ),
-    everything: bool = typer.Option(False, "--all", help="Cache-to-cap + orphans."),
+    evict_videos: bool = typer.Option(
+        False, "--evict-videos", help="Evict oldest indexed videos (requires --yes or --dry-run)."
+    ),
+    legacy: bool = typer.Option(
+        False, "--legacy", help="Remove pre-2.0 legacy folders (requires --yes or --dry-run)."
+    ),
+    target_mb: float | None = typer.Option(
+        None, "--target-mb", help="Bytes to free (MiB) when using --evict-videos."
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Confirm destructive eviction/legacy cleanup."),
+    everything: bool = typer.Option(False, "--all", help="Cache-to-cap + orphans + expired tmp."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Report only; delete nothing."),
+    json_output: bool = typer.Option(False, "--json", help="Machine-readable JSON output."),
 ) -> None:
-    """Reclaim disk: bounded download cache and orphaned frames."""
-    from watch_skill.health.clean import clean_cache, clean_orphan_frames
+    """Reclaim disk: cache, orphans, expired temp files, legacy dirs, or explicit video eviction."""
+    from watch_skill.errors import WatchSkillError
+    from watch_skill.health.clean import (
+        clean_cache,
+        clean_legacy,
+        clean_orphan_frames,
+        clean_tmp,
+        evict_indexed_videos,
+    )
 
     if everything:
-        cache = orphans = True
+        cache = orphans = tmp = True
+    if not (cache or all_cache or orphans or tmp or cache_answers or evict_videos or legacy):
+        print(
+            "Nothing selected. Use --all, or any of "
+            "--cache/--all-cache/--orphans/--tmp/--cache-answers/--evict-videos/--legacy."
+        )
+        raise typer.Exit(code=1)
+
+    steps: list[tuple[str, bool, object]] = [
+        ("cache", cache or all_cache, lambda: clean_cache(all_entries=all_cache, dry_run=dry_run)),
+        ("orphan frames", orphans, lambda: clean_orphan_frames(dry_run=dry_run)),
+        ("temp files", tmp, lambda: clean_tmp(all_entries=False, dry_run=dry_run)),
+        ("legacy dirs", legacy, lambda: clean_legacy(dry_run=dry_run, yes=yes)),
+        (
+            "indexed videos",
+            evict_videos,
+            lambda: evict_indexed_videos(
+                target_bytes=int(target_mb * 1024**2) if target_mb is not None else None,
+                dry_run=dry_run,
+                yes=yes,
+            ),
+        ),
+    ]
+
+    summary: dict[str, object] = {"dry_run": dry_run, "operations": {}, "freed_bytes": 0}
     if cache_answers:
         from watch_skill.answer.cache import clear as clear_answers
 
         removed = 0 if dry_run else clear_answers()
-        print(f"answer cache: {'would clear' if dry_run else 'cleared'} ({removed} rows)")
-        if not (cache or all_cache or orphans):
-            return
-    if not (cache or all_cache or orphans):
-        print(
-            "Nothing selected. Use --all, or any of "
-            "--cache/--all-cache/--orphans/--cache-answers."
-        )
-        raise typer.Exit(code=1)
+        summary["operations"]["answer_cache"] = {"cleared_rows": removed}
+        if not json_output:
+            print(f"answer cache: {'would clear' if dry_run else 'cleared'} ({removed} rows)")
+
     total = 0
-    for label, enabled, fn in (
-        ("cache", cache or all_cache, lambda: clean_cache(all_entries=all_cache, dry_run=dry_run)),
-        ("orphan frames", orphans, lambda: clean_orphan_frames(dry_run=dry_run)),
-    ):
+    for label, enabled, fn in steps:
         if not enabled:
             continue
-        report = fn()
+        try:
+            report = fn()  # type: ignore[operator]
+        except WatchSkillError as exc:
+            if json_output:
+                print(json.dumps(exc.to_dict(), indent=2))
+            else:
+                _console.print(f"[red]error:[/red] {_plain(exc)}")
+                print(json.dumps(exc.to_dict(), indent=2))
+            raise typer.Exit(code=1) from None
         total += report.freed_bytes
-        verb = "would free" if dry_run else "freed"
-        print(f"{label}: {verb} {report.freed_bytes / 1024**2:.1f} MiB "
-              f"({len(report.removed)} removed, {len(report.kept)} kept)")
-    print(f"total {'reclaimable' if dry_run else 'reclaimed'}: {total / 1024**2:.1f} MiB")
+        summary["operations"][label] = report.to_dict()
+        if not json_output:
+            verb = "would free" if dry_run else "freed"
+            print(
+                f"{label}: {verb} {report.freed_bytes / 1024**2:.1f} MiB "
+                f"({len(report.removed)} removed, {len(report.kept)} kept)"
+            )
+            for warn in report.warnings:
+                print(f"  warning: {warn}")
+
+    summary["freed_bytes"] = total
+    summary["freed_human"] = f"{total / 1024**2:.1f} MiB"
+    if json_output:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(f"total {'reclaimable' if dry_run else 'reclaimed'}: {total / 1024**2:.1f} MiB")
 
 
 @app.command()

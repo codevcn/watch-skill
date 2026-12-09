@@ -331,9 +331,8 @@ def report_mistake(
 
 
 @mcp.tool
-def stats() -> str:
-    """Lifetime token-savings meter: how many tokens Watch Skill's text-first
-    answers + semantic cache have saved vs naive raw-frame injection."""
+def stats(disk: bool = False, top: int = 10) -> str:
+    """Lifetime token-savings meter and optional full data-dir disk inventory."""
     from watch_skill.answer.cache import lifetime_stats
 
     data = lifetime_stats()
@@ -346,6 +345,12 @@ def stats() -> str:
             f"library syntheses: {data['library_answers_count']}",
             f"library tokens saved: ~{data['library_tokens_saved']:,}",
         ]
+    if disk:
+        from watch_skill.index.usage import full_storage_usage, index_usage, render_usage
+
+        usage = index_usage(top=top if top > 0 else None)
+        storage = full_storage_usage()
+        lines += ["", render_usage(usage, storage=storage)]
     return "\n".join(lines)
 
 

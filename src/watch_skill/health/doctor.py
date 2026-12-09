@@ -285,18 +285,43 @@ def check_yt_dlp_freshness(fix: bool = True) -> CheckResult:
 
 
 def check_disk_space() -> CheckResult:
-    """At least 2 GiB free where downloads and the index live."""
-    data_dir = get_settings().data_dir
-    probe = data_dir if data_dir.exists() else data_dir.parent
+    """At least min_free_bytes free, and managed data_dir usage under quota."""
+    from watch_skill.health.storage import collect_storage_inventory  # noqa: PLC0415
+
     try:
-        usage = shutil.disk_usage(probe)
+        inv = collect_storage_inventory()
     except OSError as exc:
-        return CheckResult("disk-space", "warn", f"could not probe {probe}: {exc}")
-    free_gib = usage.free / 1024**3
-    if usage.free >= MIN_FREE_BYTES:
-        return CheckResult("disk-space", "ok", f"{free_gib:.1f} GiB free at {probe}")
+        return CheckResult("disk-space", "warn", f"could not probe data dir: {exc}")
+
+    free_gib = inv.volume_free_bytes / 1024**3
+    min_gib = inv.min_free_bytes / 1024**3
+    used_gib = inv.total_bytes / 1024**3
+    quota_gib = inv.quota_bytes / 1024**3
+    if inv.low_free_space:
+        return CheckResult(
+            "disk-space",
+            "fail",
+            f"only {free_gib:.1f} GiB free (min {min_gib:.1f} GiB); free space or run `watch-skill clean --all`",
+        )
+    if inv.over_quota:
+        return CheckResult(
+            "disk-space",
+            "warn",
+            f"data dir uses {used_gib:.2f} GiB > {quota_gib:.2f} GiB quota — "
+            "run `watch-skill stats --disk` and `watch-skill clean --all`",
+        )
+    if inv.warning:
+        return CheckResult(
+            "disk-space",
+            "warn",
+            f"data dir at {inv.usage_ratio * 100:.0f}% of {quota_gib:.1f} GiB quota "
+            f"({used_gib:.2f} GiB used, {free_gib:.1f} GiB volume free) — "
+            "run `watch-skill clean --all` if tight",
+        )
     return CheckResult(
-        "disk-space", "warn", f"only {free_gib:.1f} GiB free at {probe} — downloads may fail"
+        "disk-space",
+        "ok",
+        f"{free_gib:.1f} GiB free ({used_gib:.2f}/{quota_gib:.1f} GiB data dir quota used)",
     )
 
 

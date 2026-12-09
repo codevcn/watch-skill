@@ -141,6 +141,9 @@ def watch(
         cue_timestamps = discover_cues(acq.video_path, metadata.duration_seconds)
 
     progress("extracting frames (scenes, dedup, OCR)", 0.35)
+    from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
+
+    reserve_storage(estimated_bytes=0, purpose="watch")
     perception: PerceptionResult | None = None
     if not transcript_only and acq.video_path is not None:
         perception = perceive(

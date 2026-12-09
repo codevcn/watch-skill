@@ -140,7 +140,14 @@ def index_usage(top: int | None = None) -> IndexUsage:
     return IndexUsage(db_bytes=db_bytes, frames_bytes=frames_total, videos=videos)
 
 
-def render_usage(usage: IndexUsage) -> str:
+def full_storage_usage() -> Any:
+    """Return full <data_dir> category breakdown and quota headroom."""
+    from watch_skill.health.storage import collect_storage_inventory
+
+    return collect_storage_inventory()
+
+
+def render_usage(usage: IndexUsage, storage: Any | None = None) -> str:
     """The report, with the command that acts on it."""
     lines = [
         f"index database : {human_bytes(usage.db_bytes)}",
@@ -148,6 +155,26 @@ def render_usage(usage: IndexUsage) -> str:
         f"total          : {human_bytes(usage.total_bytes)}  "
         f"across {len(usage.videos)} video(s)",
     ]
+    if storage is not None:
+        pct = storage.usage_ratio * 100.0
+        lines += [
+            f"data dir total : {human_bytes(storage.total_bytes)} / "
+            f"{human_bytes(storage.quota_bytes)} ({pct:.1f}%)",
+            f"volume free    : {human_bytes(storage.volume_free_bytes)} "
+            f"(min required {human_bytes(storage.min_free_bytes)})",
+            "categories     : "
+            + ", ".join(
+                f"{k}={human_bytes(v)}"
+                for k, v in storage.categories.items()
+                if v > 0
+            ),
+        ]
+        if storage.over_quota:
+            lines.append("WARNING: storage usage exceeds data_max_bytes quota.")
+        elif storage.warning:
+            lines.append("WARNING: storage usage is approaching data_max_bytes quota.")
+        if storage.low_free_space:
+            lines.append("WARNING: volume free space is below min_free_bytes.")
     if not usage.videos:
         return "\n".join(lines)
 
@@ -166,6 +193,6 @@ def render_usage(usage: IndexUsage) -> str:
     lines += [
         "",
         "Reclaim a video's share with:  watch-skill forget <video_id>",
-        "Caches, old loops, and orphaned frames:  watch-skill clean --all",
+        "Caches, temp files, and orphaned frames:  watch-skill clean --all",
     ]
     return "\n".join(lines)

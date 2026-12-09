@@ -349,11 +349,17 @@ def create_app() -> FastAPI:
         return run()
 
     @app.get("/v1/stats", tags=["system"])
-    def stats() -> dict[str, Any]:
-        """Token-savings meter and index statistics."""
+    def stats(disk: bool = False, top: int = 10) -> dict[str, Any]:
+        """Token-savings meter and optional full storage inventory."""
         from watch_skill.answer.cache import lifetime_stats
 
-        return lifetime_stats()
+        payload = dict(lifetime_stats())
+        if disk:
+            from watch_skill.index.usage import full_storage_usage, index_usage
+
+            payload["disk"] = index_usage(top=top if top > 0 else None).to_dict()
+            payload["storage"] = full_storage_usage().to_dict()
+        return payload
 
     @app.post("/v1/batch", tags=["video"])
     def watch_batch(req: BatchRequest) -> dict[str, Any]:

@@ -57,7 +57,8 @@ def run_one(
     except LeaseLost:
         return  # another worker owns it; touching the row now would be the bug
     except WatchSkillError as exc:
-        store.fail(job.job_id, owner, exc.to_dict())
+        retryable = exc.code != "jobs.legacy_removed"
+        store.fail(job.job_id, owner, exc.to_dict(), retry=retryable)
     except Exception as exc:  # noqa: BLE001 - a crash is a structured failure here
         store.fail(job.job_id, owner, {
             "error": "jobs.crashed",

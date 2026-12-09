@@ -62,8 +62,34 @@ class Settings(BaseSettings):
         description="Managed portable-binaries dir. Default: <data_dir>/bin.",
     )
     cache_max_bytes: int = Field(
-        default=20 * 1024**3,
+        default=4 * 1024**3,
+        ge=0,
         description="Download-cache size cap; LRU eviction beyond this.",
+    )
+    data_max_bytes: int = Field(
+        default=10 * 1024**3,
+        ge=0,
+        description="Total storage quota cap in bytes for <data_dir>.",
+    )
+    data_warn_ratio: float = Field(
+        default=0.8,
+        ge=0.1,
+        le=1.0,
+        description="Warn when <data_dir> usage reaches this fraction of data_max_bytes.",
+    )
+    min_free_bytes: int = Field(
+        default=2 * 1024**3,
+        ge=0,
+        description="Minimum free filesystem space required before acquisition or indexing.",
+    )
+    temp_ttl_seconds: int = Field(
+        default=86400,
+        ge=60,
+        description="Seconds before stale temporary artifacts in <data_dir>/tmp expire.",
+    )
+    auto_evict_indexed: bool = Field(
+        default=False,
+        description="Never automatically delete indexed videos under quota pressure unless enabled.",
     )
 
     # --- perception (defaults inherited from the reference project) ------
@@ -392,6 +418,22 @@ class Settings(BaseSettings):
     @property
     def evals_dir(self) -> Path:
         return self.data_dir / "evals"
+
+    @property
+    def tmp_dir(self) -> Path:
+        return self.data_dir / "tmp"
+
+    @property
+    def frames_dir(self) -> Path:
+        return self.data_dir / "frames"
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.data_dir / "logs"
+
+    @property
+    def exports_dir(self) -> Path:
+        return self.data_dir / "exports"
 
 
 def _migrate_legacy_data_dir(settings: Settings) -> None:

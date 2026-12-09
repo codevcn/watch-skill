@@ -175,6 +175,9 @@ def acquire(
             return cached
 
     _guard_source_network(source)
+    from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
+
+    reserve_storage(estimated_bytes=0, purpose="download")
     out_dir = cache.entry_dir(source, create=True)
     result = _try_chain(source, kind, out_dir, audio_only, duration_cap)
     result = identify(result)
@@ -200,6 +203,9 @@ def fetch_captions_only(source: str) -> AcquireResult:
             details={"source": source},
         )
     _guard_source_network(source)
+    from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
+
+    reserve_storage(estimated_bytes=0, purpose="download")
     out_dir = cache.entry_dir(source, create=True)
     probe = ytdlp.fetch_captions(source, out_dir)
     return AcquireResult(

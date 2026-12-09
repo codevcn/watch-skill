@@ -570,6 +570,11 @@ def forget_video(video_id_or_source: str) -> dict[str, Any]:
     Returns the forgotten video row; raises a structured error when unknown.
     """
     from watch_skill.errors import IndexError_  # noqa: PLC0415
+    from watch_skill.health.storage import (  # noqa: PLC0415
+        atomic_delete_dir,
+        is_symlink_or_junction,
+        storage_lock,
+    )
 
     video = get_video(video_id_or_source)
     if video is None:
@@ -578,16 +583,32 @@ def forget_video(video_id_or_source: str) -> dict[str, Any]:
             code="index.video_not_found",
             fix="list_videos()/`watch-skill list` shows what can be forgotten",
         )
-    conn = connect()
-    try:
-        with conn:
-            conn.execute("DELETE FROM fts WHERE video_id = ?", (video["id"],))
-            conn.execute("DELETE FROM videos WHERE id = ?", (video["id"],))
-    finally:
-        conn.close()
-    frames_dir = get_settings().data_dir / "frames" / video["id"]
-    if frames_dir.exists():
-        shutil.rmtree(frames_dir, ignore_errors=True)
+    with storage_lock():
+        conn = connect()
+        try:
+            with conn:
+                conn.execute("DELETE FROM fts WHERE video_id = ?", (video["id"],))
+                conn.execute("DELETE FROM videos WHERE id = ?", (video["id"],))
+        finally:
+            conn.close()
+        data_root = get_settings().data_dir.resolve()
+        frames_dir = data_root / "frames" / video["id"]
+        if frames_dir.exists() and not is_symlink_or_junction(frames_dir):
+            atomic_delete_dir(frames_dir)
+        extra_dir_raw = video.get("frames_dir")
+        if extra_dir_raw:
+            extra_dir = Path(str(extra_dir_raw))
+            try:
+                resolved = extra_dir.resolve()
+                if (
+                    resolved != frames_dir.resolve()
+                    and resolved.is_relative_to(data_root)
+                    and resolved.exists()
+                    and not is_symlink_or_junction(extra_dir)
+                ):
+                    atomic_delete_dir(extra_dir)
+            except OSError:
+                pass
     return video
 
 

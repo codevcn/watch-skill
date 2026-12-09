@@ -10,7 +10,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -129,40 +128,45 @@ def commit(
     Acquirers download *into* :func:`entry_dir` so committing is just writing
     the manifest — no copy of a multi-GB file.
     """
-    directory = entry_dir(source, create=True)
-    if content_digest is None and video_path is not None and video_path.is_file():
-        from watch_skill.identity import digest_file  # noqa: PLC0415
+    from watch_skill.health.storage import storage_lock  # noqa: PLC0415
 
-        content_digest = digest_file(video_path)
-    meta = {
-        "source": source,
-        "video": video_path.name if video_path else None,
-        "subtitle": subtitle_path.name if subtitle_path else None,
-        "info": info or {},
-        "content_digest": content_digest,
-        "committed_stat": (
-            stat_signature(video_path)
-            if video_path is not None and video_path.is_file() else None
-        ),
-        "committed_at": time.time(),
-    }
-    (directory / ENTRY_FILE).write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    evict_lru()
-    return CacheEntry(
-        key=directory.name,
-        dir=directory,
-        video_path=video_path,
-        subtitle_path=subtitle_path,
-        info=info or {},
-        content_digest=content_digest,
-        committed_stat=meta["committed_stat"],
-    )
+    with storage_lock():
+        directory = entry_dir(source, create=True)
+        if content_digest is None and video_path is not None and video_path.is_file():
+            from watch_skill.identity import digest_file  # noqa: PLC0415
+
+            content_digest = digest_file(video_path)
+        meta = {
+            "source": source,
+            "video": video_path.name if video_path else None,
+            "subtitle": subtitle_path.name if subtitle_path else None,
+            "info": info or {},
+            "content_digest": content_digest,
+            "committed_stat": (
+                stat_signature(video_path)
+                if video_path is not None and video_path.is_file() else None
+            ),
+            "committed_at": time.time(),
+        }
+        (directory / ENTRY_FILE).write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        evict_lru()
+        return CacheEntry(
+            key=directory.name,
+            dir=directory,
+            video_path=video_path,
+            subtitle_path=subtitle_path,
+            info=info or {},
+            content_digest=content_digest,
+            committed_stat=meta["committed_stat"],
+        )
 
 
 def _dir_size(directory: Path) -> int:
-    return sum(p.stat().st_size for p in directory.rglob("*") if p.is_file())
+    from watch_skill.health.storage import safe_dir_bytes  # noqa: PLC0415
+
+    return safe_dir_bytes(directory)
 
 
 def evict_lru(max_bytes: int | None = None) -> int:
@@ -171,31 +175,64 @@ def evict_lru(max_bytes: int | None = None) -> int:
     Returns the number of evicted entries. Recency = mtime of ``entry.json``
     (touched on every :func:`lookup` hit).
     """
+    from watch_skill.health.storage import (  # noqa: PLC0415
+        active_job_guards,
+        atomic_delete_dir,
+        is_symlink_or_junction,
+        storage_lock,
+    )
+
     cap = max_bytes if max_bytes is not None else get_settings().cache_max_bytes
-    cache_dir = get_settings().cache_dir
-    if not cache_dir.is_dir():
-        return 0
+    with storage_lock():
+        cache_dir = get_settings().cache_dir
+        if not cache_dir.is_dir() or is_symlink_or_junction(cache_dir):
+            return 0
 
-    entries: list[tuple[float, Path, int]] = []
-    total = 0
-    for directory in cache_dir.iterdir():
-        meta = directory / ENTRY_FILE
-        if not directory.is_dir() or not meta.is_file():
-            continue
-        size = _dir_size(directory)
-        total += size
-        entries.append((meta.stat().st_mtime, directory, size))
+        _, protected_keys, jobs_ok = active_job_guards()
+        entries: list[tuple[float, Path, int]] = []
+        total = 0
+        for directory in cache_dir.iterdir():
+            meta = directory / ENTRY_FILE
+            if not directory.is_dir() or not meta.is_file():
+                continue
+            if is_symlink_or_junction(directory):
+                continue
+            size = _dir_size(directory)
+            total += size
+            if not jobs_ok or directory.name in protected_keys:
+                continue
+            entries.append((meta.stat().st_mtime, directory, size))
 
-    evicted = 0
-    entries.sort()  # oldest first
-    while total > cap and entries:
-        _, directory, size = entries.pop(0)
-        shutil.rmtree(directory, ignore_errors=True)
-        total -= size
-        evicted += 1
-    return evicted
+        evicted = 0
+        entries.sort()  # oldest first
+        while total > cap and entries:
+            _, directory, size = entries.pop(0)
+            atomic_delete_dir(directory)
+            total -= size
+            evicted += 1
+        return evicted
 
 
 def clear() -> None:
-    """Remove the entire cache (used by `watch-skill cache clear`)."""
-    shutil.rmtree(get_settings().cache_dir, ignore_errors=True)
+    """Remove unguarded cache entries (used by `watch-skill cache clear`)."""
+    from watch_skill.health.storage import (  # noqa: PLC0415
+        active_job_guards,
+        atomic_delete_dir,
+        is_symlink_or_junction,
+        storage_lock,
+    )
+
+    with storage_lock():
+        cache_dir = get_settings().cache_dir
+        if not cache_dir.is_dir() or is_symlink_or_junction(cache_dir):
+            return
+        _, protected_keys, jobs_ok = active_job_guards()
+        for directory in list(cache_dir.iterdir()):
+            if is_symlink_or_junction(directory):
+                continue
+            if not jobs_ok or directory.name in protected_keys:
+                continue
+            if directory.is_dir():
+                atomic_delete_dir(directory)
+            else:
+                directory.unlink(missing_ok=True)
