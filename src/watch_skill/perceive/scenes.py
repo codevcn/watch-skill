@@ -7,6 +7,7 @@ empty-list contract for a static shot.
 """
 from __future__ import annotations
 
+import functools
 import re
 import subprocess
 from pathlib import Path
@@ -173,20 +174,53 @@ def detect_scenes(
     return [(_seconds(start), _seconds(end)) for start, end in scene_list]
 
 
+@functools.lru_cache(maxsize=4)
+def _phash_dct_matrix(img_size: int):
+    import numpy as np  # noqa: PLC0415
+
+    n = np.arange(img_size, dtype=np.float64)
+    k = np.arange(img_size, dtype=np.float64)[:, None]
+    return 2.0 * np.cos(np.pi * k * (2.0 * n + 1.0) / (2.0 * img_size))
+
+
 def compute_phash(image_path: Path) -> str:
-    """Perceptual hash (phash) of an image, as a hex string."""
+    """Perceptual hash (phash) of an image, as a hex string.
+
+    Computes the 32x32 2D Type-II DCT directly in NumPy rather than delegating
+    to ``imagehash.phash`` (which lazily imports ``scipy.fftpack`` /
+    ``scipy.special._ufuncs`` and can deadlock on Windows stdio MCP worker
+    threads while adding ~80 MB of scipy memory).
+    """
     try:
-        import imagehash  # noqa: PLC0415
+        import numpy as np  # noqa: PLC0415
         from PIL import Image  # noqa: PLC0415
     except ImportError as exc:
         raise PerceptionError(
-            "imagehash/Pillow are not installed",
+            "Pillow/numpy are not installed",
             code="perceive.missing_dependency",
             fix='install the perception extras: `pip install "watch-skill[perceive]"` '
             '(from a checkout: `uv sync --extra perceive`)',
         ) from exc
+
+    hash_size = 8
+    img_size = hash_size * 4
+    resample = Image.Resampling.LANCZOS
     with Image.open(image_path) as img:
-        return str(imagehash.phash(img))
+        pixels = np.asarray(
+            img.convert("L").resize((img_size, img_size), resample),
+            dtype=np.float64,
+        )
+    dct_mat = _phash_dct_matrix(img_size)
+    dct = (dct_mat @ pixels) @ dct_mat.T
+    # Zero tiny IEEE-754 DC leakage in constant frames to match scipy.fftpack.dct.
+    dct[np.abs(dct) < 1e-8] = 0.0
+    low = dct[:hash_size, :hash_size]
+    med = np.median(low)
+    diff = (low > med).reshape(-1)
+    value = 0
+    for bit in diff:
+        value = (value << 1) | int(bool(bit))
+    return f"{value:0{(hash_size * hash_size) // 4}x}"
 
 
 def hamming_distance(hash_a: str, hash_b: str) -> int:

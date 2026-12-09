@@ -174,3 +174,38 @@ def test_focused_scene_detection_scans_only_the_window(sample_video, tmp_path) -
     for start, end in spans:
         assert start >= 3.9, f"scene starts before the window: {start}"
         assert end <= 8.2, f"scene ends after the window: {end}"
+
+
+def test_compute_phash_avoids_scipy_import(tmp_path) -> None:
+    """Regression: lazy-importing scipy.special._ufuncs inside a daemon worker
+    thread while FastMCP stdio stdin-reader is blocked deadlocked Windows MCP
+    `watch_video`. compute_phash must compute its 2D DCT in NumPy/PIL without
+    importing scipy, while matching perceptual hash semantics."""
+    import subprocess
+    import sys
+
+    from PIL import Image, ImageDraw
+
+    img_path = tmp_path / "slide.png"
+    img = Image.new("RGB", (160, 120), (18, 32, 64))
+    ImageDraw.Draw(img).rectangle([(20, 30), (140, 90)], fill=(255, 255, 255))
+    img.save(img_path)
+
+    code = (
+        "import sys; "
+        "from pathlib import Path; "
+        "from watch_skill.perceive.scenes import compute_phash; "
+        f"h = compute_phash(Path({str(img_path)!r})); "
+        "assert len(h) == 16, h; "
+        "assert 'scipy' not in sys.modules, 'compute_phash imported scipy'; "
+        "print(h)"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr or res.stdout
+
+    import imagehash
+
+    with Image.open(img_path) as handle:
+        expected = str(imagehash.phash(handle))
+    assert res.stdout.strip() == expected
+
