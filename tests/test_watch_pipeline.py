@@ -55,7 +55,8 @@ def test_watch_missing_file_is_structured(tmp_path: Path) -> None:
     assert excinfo.value.code == "acquire.file_not_found"
 
 
-def test_watch_screen_source_points_at_loop(tmp_path: Path) -> None:
+def test_watch_screen_source_is_refused(tmp_path: Path) -> None:
     with pytest.raises(AcquisitionError) as excinfo:
         watch("screen:", out_dir=tmp_path / "w")
-    assert excinfo.value.code == "acquire.capture_required"
+    assert excinfo.value.code == "acquire.unsupported_live_capture"
+    assert excinfo.value.fix

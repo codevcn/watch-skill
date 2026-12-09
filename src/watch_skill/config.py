@@ -55,7 +55,7 @@ class Settings(BaseSettings):
     # --- storage ---------------------------------------------------------
     data_dir: Path = Field(
         default_factory=lambda: Path.home() / ".watch-skill",
-        description="Root for cache, index, loops, health log, managed binaries.",
+        description="Root for cache, index, models, health log, managed binaries.",
     )
     bin_dir: Path | None = Field(
         default=None,
@@ -194,8 +194,8 @@ class Settings(BaseSettings):
     cost_ceiling_run_usd: float = Field(
         default=5.0,
         description="Ceiling for everything ONE run spends — indexing "
-        "descriptions, answers, loop critics, library synthesis, extraction "
-        "and verification together, not just follow-up questions.",
+        "descriptions, answers, library synthesis, and extraction "
+        "together, not just follow-up questions.",
     )
     cost_policy: str = Field(
         default="cheapest",
@@ -218,17 +218,6 @@ class Settings(BaseSettings):
         "two models never mix. The big models want ~2 GB+ RAM: not for the "
         "8 GB reference machine.",
     )
-    webhook_url: str | None = Field(
-        default=None,
-        description="POST every monitor event here as JSON (n8n/Zapier/your "
-        "endpoint). At-least-once, 3 attempts with backoff; events.jsonl is "
-        "written regardless.",
-    )
-    webhook_secret: SecretStr | None = Field(
-        default=None,
-        description="When set, events carry X-WatchSkill-Signature: "
-        "sha256=<HMAC-SHA256 of the body> for receiver-side verification.",
-    )
     vision_batch_size: int = Field(
         default=8,
         description="Frames per describe_frames call. Lower (2-4) for small local models.",
@@ -239,10 +228,6 @@ class Settings(BaseSettings):
     vision_local_timeout_seconds: float = Field(
         default=900.0,
         description="Timeout for local (Ollama) vision calls — CPU model loads take minutes.",
-    )
-    critic_frame_cap: int = Field(
-        default=10,
-        description="Max frames sent to the loop critic in one call. Lower (4) for local models.",
     )
 
     retrieval_ocr_dedup_enabled: bool = Field(
@@ -371,8 +356,8 @@ class Settings(BaseSettings):
     mcp_worker_idle_seconds: float = Field(
         default=300.0,
         ge=0.0,
-        description="Seconds of inactivity with no active calls, durable jobs, "
-        "or live sessions before the lazy stdio proxy shuts down its worker "
+        description="Seconds of inactivity with no active calls or durable jobs "
+        "before the lazy stdio proxy shuts down its worker "
         "(0 keeps the worker alive).",
     )
     model_idle_unload_seconds: float = Field(
@@ -395,10 +380,6 @@ class Settings(BaseSettings):
     @property
     def index_path(self) -> Path:
         return self.data_dir / "index.db"
-
-    @property
-    def loops_dir(self) -> Path:
-        return self.data_dir / "loops"
 
     @property
     def health_log_path(self) -> Path:

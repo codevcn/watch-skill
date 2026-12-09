@@ -28,13 +28,28 @@ def test_tools_are_registered() -> None:
             return {t.name for t in await client.list_tools()}
 
     names = asyncio.run(_list())
-    assert {"watch_video", "ask_video", "get_moment", "search_videos", "list_videos", "doctor"} <= names
-    # the loop family: v0.6 names unchanged (compat contract) + v0.7 loop types
-    assert {"loop_start", "loop_iterate", "loop_status"} <= names
-    assert {"loop_video_gen", "loop_game", "loop_monitor"} <= names
-    assert {"extract_chapters", "extract_bug_report", "analyze_hook"} <= names
-    # v1.0 library layer
-    assert {"library_synthesize", "library_overview"} <= names
+    expected_m1 = {
+        "watch_video",
+        "ask_video",
+        "get_moment",
+        "search_videos",
+        "list_videos",
+        "watch_batch",
+        "generate_viewer",
+        "extract_chapters",
+        "extract_bug_report",
+        "analyze_hook",
+        "library_synthesize",
+        "library_overview",
+        "report_mistake",
+        "stats",
+        "check_source",
+        "execution_plan",
+        "get_status",
+        "cancel_job",
+        "doctor",
+    }
+    assert names == expected_m1
 
 
 def test_docs_state_the_real_tool_count() -> None:

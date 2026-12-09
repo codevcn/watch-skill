@@ -45,25 +45,35 @@ class JobStage(str, Enum):  # noqa: UP042 — matches SourceKind
     QUEUED = "queued"
     ACQUIRE = "acquire"
     PROBE = "probe"
-    CAPTURE = "capture"
     SEGMENT = "segment"
     FRAMES = "frames"
     OCR = "ocr"
     AUDIO = "audio"
     TRANSCRIBE = "transcribe"
     EMBED = "embed"
-    FUSE_EVENTS = "fuse-events"
     FINALIZE = "finalize"
-    VERIFY = "verify"
     DONE = "done"
 
 
 ORDERED_STAGES: tuple[JobStage, ...] = (
-    JobStage.QUEUED, JobStage.ACQUIRE, JobStage.PROBE, JobStage.CAPTURE,
+    JobStage.QUEUED, JobStage.ACQUIRE, JobStage.PROBE,
     JobStage.SEGMENT, JobStage.FRAMES, JobStage.OCR, JobStage.AUDIO,
-    JobStage.TRANSCRIBE, JobStage.EMBED, JobStage.FUSE_EVENTS,
-    JobStage.FINALIZE, JobStage.VERIFY, JobStage.DONE,
+    JobStage.TRANSCRIBE, JobStage.EMBED, JobStage.FINALIZE, JobStage.DONE,
 )
+
+_LEGACY_STAGE_MAP: dict[str, JobStage] = {
+    "capture": JobStage.ACQUIRE,
+    "fuse-events": JobStage.FINALIZE,
+    "verify": JobStage.FINALIZE,
+}
+
+
+def parse_job_stage(value: str) -> JobStage:
+    """Parse a persisted job stage, mapping pruned v1.x stages safely."""
+    try:
+        return JobStage(value)
+    except ValueError:
+        return _LEGACY_STAGE_MAP.get(value, JobStage.FINALIZE)
 
 
 class JobEvent(BaseModel):

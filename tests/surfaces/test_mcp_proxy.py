@@ -213,13 +213,13 @@ def test_proxy_discovery_uses_cached_manifest_without_spawning_worker(
     assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 2
 
 
-def test_proxy_reap_respects_active_jobs_and_live_sessions(tmp_path: Path) -> None:
+def test_proxy_reap_respects_active_jobs(tmp_path: Path) -> None:
     worker_py = tmp_path / "fake_worker.py"
     worker_py.write_text(_FAKE_WORKER_SCRIPT, encoding="utf-8")
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True)
 
-    # Seed active durable job + active live session.
+    # Seed active durable job; a stale v1.x live.db must NOT pin the worker alive.
     jobs_conn = sqlite3.connect(data_dir / "jobs.db")
     jobs_conn.execute("CREATE TABLE jobs (job_id TEXT PRIMARY KEY, state TEXT NOT NULL)")
     jobs_conn.execute("INSERT INTO jobs VALUES ('j1', 'running')")
@@ -257,19 +257,11 @@ def test_proxy_reap_respects_active_jobs_and_live_sessions(tmp_path: Path) -> No
         assert proxy.maybe_reap_idle(now=far_future) is False
         assert proxy._worker is not None
 
-        # Clear job -> active live session still blocks reaper.
+        # Clearing jobs lets the worker reap even if a legacy live.db sits on disk.
         jobs_conn = sqlite3.connect(data_dir / "jobs.db")
         jobs_conn.execute("UPDATE jobs SET state = 'succeeded'")
         jobs_conn.commit()
         jobs_conn.close()
-        assert proxy.maybe_reap_idle(now=far_future) is False
-        assert proxy._worker is not None
-
-        # Stop live session -> reaper shuts down the worker cleanly.
-        live_conn = sqlite3.connect(data_dir / "live.db")
-        live_conn.execute("UPDATE live_sessions SET state = 'stopped'")
-        live_conn.commit()
-        live_conn.close()
         assert proxy.maybe_reap_idle(now=far_future) is True
         assert proxy._worker is None
     finally:

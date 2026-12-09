@@ -1,11 +1,11 @@
-"""Disk housekeeping: LRU cache eviction, loop pruning, orphan frames."""
+"""Disk housekeeping: LRU cache eviction and orphan frames."""
 from __future__ import annotations
 
 import time
 from pathlib import Path
 
 from watch_skill.config import get_settings, reset_settings
-from watch_skill.health.clean import clean_cache, clean_loops, clean_orphan_frames
+from watch_skill.health.clean import clean_cache, clean_orphan_frames
 
 
 def _fake_cache_entry(name: str, size: int, age_rank: int) -> Path:
@@ -40,22 +40,6 @@ def test_clean_cache_dry_run_deletes_nothing(monkeypatch) -> None:
     report = clean_cache(dry_run=True)
     assert entry.exists()
     assert report.freed_bytes >= 5000
-
-
-def test_clean_loops_keeps_most_recent() -> None:
-    loops_dir = get_settings().loops_dir
-    for i in range(4):
-        d = loops_dir / f"loop{i}"
-        d.mkdir(parents=True)
-        (d / "state.json").write_text("{}", encoding="utf-8")
-        stamp = time.time() - i * 1000  # loop0 newest
-        import os
-
-        os.utime(d, (stamp, stamp))
-    report = clean_loops(keep=2)
-    remaining = sorted(p.name for p in loops_dir.iterdir())
-    assert remaining == ["loop0", "loop1"]
-    assert len(report.removed) == 2
 
 
 def test_clean_orphan_frames_spares_indexed() -> None:

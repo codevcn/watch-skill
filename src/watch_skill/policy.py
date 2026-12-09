@@ -58,21 +58,9 @@ class Channel(str, Enum):  # noqa: UP042 — matches SourceKind
     LOCAL_MODEL = "local_model"
     """Any call to a model on this machine (Ollama, a local server)."""
 
-    WEBHOOK = "webhook"
-    """Loop/monitor events POSTed to an operator-configured endpoint."""
-
     TELEMETRY = "telemetry"
     """Usage reporting. Watch Skill sends none; the channel exists so the
     policy can state that, and so an added integration cannot slip past."""
-
-    VERIFICATION_HTTP = "verification_http"
-    """HTTP assertions made by a verification contract."""
-
-    ACTION = "action_effect"
-    """A governed side effect leaving this machine — an approved correction
-    calling an endpoint, for instance. Separate from every channel above
-    because those all *read*: this one changes something in the world, and an
-    operator who permitted a model call has not permitted that."""
 
 
 class SceneDescriptionMode(str, Enum):  # noqa: UP042 — matches SourceKind
@@ -119,13 +107,8 @@ _FIXES: dict[Channel, str] = {
     Channel.CLOUD_MODEL: "cloud providers are disabled by the current policy; "
                          "configure a local provider or relax the policy",
     Channel.LOCAL_MODEL: "local model calls are disabled by the current policy",
-    Channel.WEBHOOK: "webhooks are disabled by the current policy; unset "
-                     "--offline or WATCHSKILL_WEBHOOK_URL",
     Channel.TELEMETRY: "Watch Skill sends no telemetry; this channel is "
                        "permanently denied",
-    Channel.VERIFICATION_HTTP: "add the host to the contract's allowed_origins",
-    Channel.ACTION: "governed side effects are disabled by the current policy; "
-                    "unset WATCHSKILL_OFFLINE, or run the correction yourself",
 }
 
 
@@ -145,13 +128,7 @@ class ExecutionPolicy(BaseModel):
     allow_text_egress: bool = True
     allow_cloud_models: bool = True
     allow_local_models: bool = True
-    allow_webhooks: bool = True
     allow_telemetry: bool = False
-    allow_actions: bool = True
-    """Whether an approved correction may reach the network at all. Approval
-    and policy are separate gates on purpose: a human saying yes does not
-    override an operator's decision that this machine performs no outbound
-    side effects, and offline mode closes this channel like every other."""
     provider_allowlist: tuple[str, ...] | None = Field(
         default=None,
         description="When set, only these providers may be called. None = any "
@@ -190,10 +167,7 @@ class ExecutionPolicy(BaseModel):
             Channel.TEXT: self.allow_text_egress or local,
             Channel.CLOUD_MODEL: self.allow_cloud_models,
             Channel.LOCAL_MODEL: self.allow_local_models,
-            Channel.WEBHOOK: self.allow_webhooks,
             Channel.TELEMETRY: self.allow_telemetry,
-            Channel.VERIFICATION_HTTP: not self.offline,
-            Channel.ACTION: self.allow_actions,
         }[channel]
         if not flag:
             return Decision(False, channel, "disabled by policy", provider)
@@ -257,9 +231,7 @@ def _from_settings() -> ExecutionPolicy:
         allow_text_egress=cloud_models,
         allow_cloud_models=cloud_models,
         allow_local_models=True,
-        allow_webhooks=not offline,
         allow_telemetry=False,
-        allow_actions=not offline,
         provider_allowlist=allowlist,
         scene_descriptions=scene_mode,
         max_usd_per_call=settings.cost_ceiling_usd,
@@ -319,8 +291,8 @@ def guard_egress(channel: Channel, *, provider: str | None = None) -> Decision:
 class CostLedger:
     """What one run has spent, and on what.
 
-    Every priced call lands here — indexing descriptions, answers, loop
-    critics, library synthesis, extraction, verification — not just follow-up
+    Every priced call lands here — indexing descriptions, answers,
+    library synthesis, and extraction — not just follow-up
     questions, which is all the previous meter counted. Estimates and
     provider-reported usage are kept apart so a report never presents one as
     the other.

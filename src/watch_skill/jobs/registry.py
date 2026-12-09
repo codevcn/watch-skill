@@ -78,6 +78,8 @@ class JobHandler(Protocol):
         ...
 
 
+LEGACY_REMOVED_KINDS = frozenset({"finalize_live"})
+
 _HANDLERS: dict[str, JobHandler] = {}
 
 
@@ -86,6 +88,13 @@ def register(kind: str, handler: JobHandler) -> None:
 
 
 def get_handler(kind: str) -> JobHandler:
+    if kind in LEGACY_REMOVED_KINDS:
+        raise WatchSkillError(
+            f"job kind {kind!r} was removed in Watch Skill 2.0",
+            code="jobs.legacy_removed",
+            fix="live sessions were removed in Watch Skill 2.0; export or record to a video file and index it with `watch_video` instead",
+            details={"kind": kind},
+        )
     if kind not in _HANDLERS:
         raise WatchSkillError(
             f"no handler registered for job kind {kind!r}",

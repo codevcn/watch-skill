@@ -14,17 +14,12 @@ un-measured path — never as a zero.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import re
-import shutil
-import subprocess
-import time
 from pathlib import Path
 from typing import Any
 
 from watch_skill.bench.video_backends.adapters import adversal_parse
-from watch_skill.bench.video_backends.sanitize import sanitize
 from watch_skill.bench.video_backends.types import (
     BackendCue,
     BackendDescription,
@@ -34,6 +29,7 @@ from watch_skill.bench.video_backends.types import (
     OutcomeStatus,
     TimestampSemantics,
 )
+from watch_skill.errors import WatchSkillError
 
 PACKAGE = "adversal-cli"
 EXPECTED_VERSION = "0.1.4"
@@ -61,136 +57,40 @@ class AdversalMcpAdapter:
         python: str | None = None,
         timeout: float = 900.0,
     ) -> None:
-        self.executable = executable or shutil.which("adversal-cli") or "adversal-cli"
-        # The interpreter the package is installed into, used only to read its
-        # version. adversal-cli needs Python >= 3.13 and Watch Skill supports
-        # 3.11, so the two commonly live in different environments.
+        self.executable = executable or "adversal-cli"
         self.python = python
         self.timeout = timeout
         self._description: BackendDescription | None = None
 
     # --- transport ----------------------------------------------------------
 
-    async def _call_async(self, tool: str, arguments: dict[str, Any]) -> tuple[str, Any]:
-        from fastmcp import Client
-        from fastmcp.client.transports import StdioTransport
-
-        transport = StdioTransport(command=self.executable, args=[])
-        async with Client(transport) as client:
-            result = await client.call_tool(tool, arguments)
-        text = _result_text(result)
-        return text, result
-
     def call(self, tool: str, arguments: dict[str, Any]) -> CallRecord:
-        """One tool call, timed and classified.
-
-        A fresh subprocess per call. That is slower than holding one open, and
-        it is the honest choice: 0.1.4 caches its access token for the lifetime
-        of the process, so a long-lived server would measure a warm token on
-        every call but the first and quietly flatter the latency numbers.
-        """
-        started = time.perf_counter()
-        try:
-            text, _ = asyncio.run(
-                asyncio.wait_for(self._call_async(tool, arguments), self.timeout)
-            )
-            status = adversal_parse.classify(text)
-            error = None
-        except TimeoutError:
-            text, status = "", OutcomeStatus.TRANSPORT_ERROR
-            error = f"timed out after {self.timeout}s"
-        except Exception as exc:  # a broken call is a result, not a crash
-            text, status = "", OutcomeStatus.TRANSPORT_ERROR
-            error = f"{type(exc).__name__}: {exc}"[:300]
-        elapsed = time.perf_counter() - started
-
-        return CallRecord(
-            tool=tool,
-            arguments=sanitize(arguments),
-            status=status,
-            latency_seconds=round(elapsed, 4),
-            # Sanitized here, at the moment of capture, so an unredacted
-            # message never exists in a record that later gets written out.
-            message_excerpt=sanitize(text)[:2000],
-            error=sanitize(error) if error else None,
+        """Refuse live third-party benchmark transport from product runtime."""
+        del tool, arguments
+        raise WatchSkillError(
+            "live third-party video backend upload is disabled in the video engine runtime",
+            code="policy.external_benchmark_disabled",
+            fix="Use offline benchmark replay with `--from-raw <raw.json>` instead of uploading local videos externally.",
         )
 
     # --- identity -----------------------------------------------------------
 
     def package_version(self) -> tuple[str, str]:
-        """The adversal-cli version, and how it was established.
-
-        Read from installed package metadata, not from the MCP handshake: the
-        handshake reports the FastMCP framework's version in the server-version
-        field, and putting that number at the top of a report about 0.1.4 would
-        be wrong in a way nobody would catch.
-        """
-        interpreter = self.python
-        if interpreter is None:
-            return "unknown", "no interpreter given for the adversal-cli environment"
-        try:
-            result = subprocess.run(
-                [interpreter, "-c",
-                 "import importlib.metadata as m;print(m.version('adversal-cli'))"],
-                capture_output=True, text=True, timeout=60, check=True,
-            )
-            return result.stdout.strip(), f"importlib.metadata via {Path(interpreter).name}"
-        except (OSError, subprocess.SubprocessError) as exc:
-            return "unknown", f"could not read package metadata: {type(exc).__name__}"
+        """Live external backend inspection is disabled in offline runtime."""
+        return "disabled", "third-party benchmark execution removed from product runtime"
 
     def describe(self) -> BackendDescription:
         if self._description is not None:
             return self._description
-
         version, source = self.package_version()
-        server_name = server_version = protocol = None
-        tools: list[str] = []
-        notes: list[str] = []
-        try:
-            server_name, server_version, protocol, tools = asyncio.run(self._handshake())
-        except Exception as exc:  # noqa: BLE001 — a failed handshake is a finding
-            notes.append(f"handshake failed: {type(exc).__name__}: {exc}"[:200])
-
-        if server_version and version != "unknown" and server_version != version:
-            notes.append(
-                f"the MCP handshake reports server version {server_version}, which is "
-                f"the FastMCP framework's version, not adversal-cli's ({version}); "
-                "the provider version is not discoverable over MCP"
-            )
-        if version != "unknown" and version != EXPECTED_VERSION:
-            notes.append(
-                f"installed adversal-cli is {version}, not the {EXPECTED_VERSION} "
-                "this benchmark was written against"
-            )
-
         self._description = BackendDescription(
             name=self.name,
             version=version,
             version_source=source,
-            transport="stdio MCP (fastmcp client -> adversal-cli)",
-            server_name=server_name,
-            server_version=server_version,
-            protocol_version=protocol,
-            tools=sorted(tools),
-            notes=notes,
+            transport="disabled",
+            notes=["live third-party upload removed from product runtime; artifact parsers remain for --from-raw"],
         )
         return self._description
-
-    async def _handshake(self) -> tuple[str | None, str | None, str | None, list[str]]:
-        from fastmcp import Client
-        from fastmcp.client.transports import StdioTransport
-
-        transport = StdioTransport(command=self.executable, args=[])
-        async with Client(transport) as client:
-            init = getattr(client, "initialize_result", None)
-            info = getattr(init, "serverInfo", None) if init else None
-            tools = await client.list_tools()
-            return (
-                getattr(info, "name", None),
-                getattr(info, "version", None),
-                getattr(init, "protocolVersion", None) if init else None,
-                [tool.name for tool in tools],
-            )
 
     # --- operations ---------------------------------------------------------
 

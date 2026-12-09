@@ -7,8 +7,7 @@ on-disk manifest cache so an idle IDE connection keeps memory near baseline
 
 The real ``watch-skill serve --direct`` worker is spawned only on the first
 tool call or resource read (or once per version when the manifest cache does not
-exist yet) and is shut down once idle with no active tool calls, durable jobs,
-or live watch sessions.
+exist yet) and is shut down once idle with no active tool calls or durable jobs.
 """
 from __future__ import annotations
 
@@ -196,15 +195,10 @@ def _sqlite_has_row(db_path: Path, query: str) -> bool:
 
 
 def _has_active_background_work(data_dir: Path) -> bool:
-    """Return True if durable jobs or live sessions must keep the worker alive."""
+    """Return True if durable jobs must keep the worker alive."""
     if _sqlite_has_row(
         data_dir / "jobs.db",
         "SELECT 1 FROM jobs WHERE state IN ('queued', 'running', 'cancelling') LIMIT 1",
-    ):
-        return True
-    if _sqlite_has_row(
-        data_dir / "live.db",
-        "SELECT 1 FROM live_sessions WHERE state IN ('starting', 'running', 'paused', 'stopping') LIMIT 1",
     ):
         return True
     return False

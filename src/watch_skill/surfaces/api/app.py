@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import base64
 import secrets
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +31,6 @@ _HTTP_STATUS_BY_PREFIX = {
     "transcribe": 502,
     "config": 400,
     "perceive": 422,
-    "loop": 422,
     "index": 404,
 }
 
@@ -106,51 +104,12 @@ class LibraryAskRequest(BaseModel):
     k_videos: int = Field(default=5, ge=1, le=20, description="How many videos to consult.")
 
 
-class CaptureRequest(BaseModel):
-    """POST /v1/capture body."""
-
-    target: str = Field(description="http(s) URL, `screen:`, `window:<title>`, or a video path.")
-    duration: float = Field(default=10.0, gt=0, le=600)
-    script: list[dict[str, Any]] | None = None
-
-
-class VerifyRequest(BaseModel):
-    """A contract to freeze and run. Mirrors the MCP verify_contract tool."""
-
-    title: str
-    checks: list[dict[str, Any]]
-    working_dir: str = "."
-    allowed_origins: list[str] = Field(default_factory=list)
-
-
-class LoopStartRequest(BaseModel):
-    """POST /v1/loops body."""
-
-    target: str
-    pass_criteria: str
-    script: list[dict[str, Any]] | None = None
-    max_iterations: int = Field(default=5, ge=1, le=25)
-    duration: float = Field(default=8.0, gt=0, le=600)
-
-
-def _loop_response(state: Any) -> dict[str, Any]:
-    from watch_skill.loop.reportfmt import format_loop_state
-
-    return {
-        "loop_id": state.loop_id,
-        "status": state.status,
-        "target": state.target,
-        "iterations": state.iterations,
-        "report": format_loop_state(state),
-    }
-
-
 def create_app() -> FastAPI:
     """Build the FastAPI app (separate factory so tests get fresh instances)."""
     app = FastAPI(
         title="Watch Skill API",
         version=__version__,
-        description="Give any agent a video input: watch, index, ask, capture, loop.",
+        description="Give any agent a video input: watch, index, and ask.",
         dependencies=[Depends(_require_auth)],
     )
 
@@ -244,105 +203,6 @@ def create_app() -> FastAPI:
             raise _http_error(exc) from exc
         return payload
 
-    @app.post("/v1/live", tags=["live"])
-    def live_start(body: dict[str, Any]) -> dict[str, Any]:
-        """Start watching something as it happens."""
-        from watch_skill.live import start_live
-
-        try:
-            session = start_live(
-                body["target"], kind=body.get("kind", "file_replay"),
-                profile=body.get("profile", "local-lite"),
-                fps=float(body.get("fps", 2.0)),
-                buffer_seconds=float(body.get("buffer_seconds", 120.0)),
-                allow_local=bool(body.get("allow_local", False)),
-                allowed_hosts=body.get("allowed_hosts") or None,
-            )
-        except WatchSkillError as exc:
-            raise _http_error(exc) from exc
-        return session.to_public()
-
-    @app.get("/v1/live", tags=["live"])
-    def live_list(active_only: bool = False) -> dict[str, Any]:
-        from watch_skill.live import list_live
-
-        return {"sessions": list_live(active_only)}
-
-    @app.get("/v1/live/{session_id}", tags=["live"])
-    def live_status(session_id: str) -> dict[str, Any]:
-        from watch_skill.live import status
-
-        try:
-            return status(session_id)
-        except WatchSkillError as exc:
-            raise _http_error(exc) from exc
-
-    @app.get("/v1/live/{session_id}/events", tags=["live"])
-    def live_events(
-        session_id: str, cursor: str = "", limit: int = 50, wait: float = 0.0
-    ) -> dict[str, Any]:
-        """Cursor-addressed event deltas. Repeating a cursor is idempotent."""
-        from watch_skill.live import observe
-
-        try:
-            return observe(session_id, cursor=cursor or None, limit=limit,
-                           timeout_seconds=wait)
-        except WatchSkillError as exc:
-            raise _http_error(exc) from exc
-
-    @app.get("/v1/live/{session_id}/aligned", tags=["live"])
-    def live_aligned(
-        session_id: str, media_ts: float, window: float = 2.0
-    ) -> dict[str, Any]:
-        """Everything every stream observed around one moment."""
-        from watch_skill.live import aligned_evidence
-
-        try:
-            return aligned_evidence(session_id, media_ts, window=window)
-        except WatchSkillError as exc:
-            raise _http_error(exc) from exc
-
-    @app.get("/v1/live/{session_id}/fused", tags=["live"])
-    def live_fused(session_id: str, window: float = 2.0) -> dict[str, Any]:
-        """Correlated multimodal timeline; observation and inference kept apart."""
-        from watch_skill.live.fusion import fuse_session
-
-        try:
-            return fuse_session(session_id, window=window)
-        except WatchSkillError as exc:
-            raise _http_error(exc) from exc
-
-    @app.post("/v1/live/{session_id}/ask", tags=["live"])
-    def live_ask(session_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        from watch_skill.live import ask_live
-
-        try:
-            return ask_live(session_id, body["question"],
-                            scope=body.get("scope", "recent"),
-                            seconds=float(body.get("seconds", 30.0)))
-        except WatchSkillError as exc:
-            raise _http_error(exc) from exc
-
-    @app.post("/v1/live/{session_id}/stop", tags=["live"])
-    def live_stop(session_id: str, finalize: bool = True) -> dict[str, Any]:
-        from watch_skill.live import stop_live
-        from watch_skill.live.finalize import finalize_session
-
-        try:
-            payload = stop_live(session_id)
-            if finalize:
-                payload["finalized_video_id"] = finalize_session(session_id)
-        except WatchSkillError as exc:
-            raise _http_error(exc) from exc
-        return payload
-
-    @app.get("/v1/capture-capabilities", tags=["system"])
-    def capture_capabilities() -> dict[str, Any]:
-        """What this machine can actually record, and how each was checked."""
-        from watch_skill.live import capability_matrix
-
-        return capability_matrix()
-
     @app.get("/v1/jobs", tags=["jobs"])
     def jobs_list(state: str | None = None, limit: int = 25) -> dict[str, Any]:
         """Durable jobs on this machine, newest first."""
@@ -386,38 +246,6 @@ def create_app() -> FastAPI:
                  else settings.vision_strong_model)
         return execution_plan(phase=f"vision.{tier}", provider=provider,
                               model=model, frames=frames)
-
-    @app.post("/v1/verify", tags=["verify"])
-    def verify(req: VerifyRequest) -> dict[str, Any]:
-        """Run a frozen contract's deterministic checks over an agent run."""
-        from watch_skill.verify import draft_contract, verify_run
-
-        try:
-            contract = draft_contract(req.title, req.checks, created_by="rest").freeze()
-            bundle, attestation = verify_run(
-                contract, working_dir=req.working_dir,
-                allowed_origins=req.allowed_origins,
-            )
-        except WatchSkillError as exc:
-            raise _http_error(exc) from exc
-        payload = bundle.model_dump(mode="json")
-        payload["attestation"] = attestation.model_dump(mode="json")
-        return payload
-
-    @app.get("/v1/verify/{run_id}", tags=["verify"])
-    def verify_show(run_id: str) -> dict[str, Any]:
-        """Read a recorded run back, re-checking its attestation."""
-        from watch_skill.verify import load_run
-
-        try:
-            contract, bundle, attestation = load_run(run_id)
-        except WatchSkillError as exc:
-            raise _http_error(exc) from exc
-        return {
-            "contract": contract.model_dump(mode="json"),
-            "evidence": bundle.model_dump(mode="json"),
-            "attestation": attestation.model_dump(mode="json"),
-        }
 
     @app.get("/v1/videos/{video}/moment", tags=["video"])
     def get_moment(
@@ -474,59 +302,6 @@ def create_app() -> FastAPI:
         from watch_skill.library import library_overview as run
 
         return run()
-
-    @app.post("/v1/capture", tags=["loop"])
-    def capture(req: CaptureRequest) -> dict[str, Any]:
-        """Record a URL session / screen / window, then analyze + index it."""
-        from watch_skill.index import index_watch_result
-        from watch_skill.loop import capture as run_capture
-        from watch_skill.watch import watch
-
-        try:
-            out_dir = Path(tempfile.mkdtemp(prefix="watch-skill-capture-"))
-            cap = run_capture(req.target, out_dir, script=req.script, duration_seconds=req.duration)
-            result = watch(str(cap.video_path), use_cache=False)
-            result.acquisition.source = f"capture:{req.target}"
-            video_id = index_watch_result(result)
-        except WatchSkillError as exc:
-            raise _http_error(exc) from exc
-        return {"video_id": video_id, "kind": cap.kind, "video_path": str(cap.video_path)}
-
-    @app.post("/v1/loops", tags=["loop"])
-    def loop_start(req: LoopStartRequest) -> dict[str, Any]:
-        """Start THE LOOP: capture + critique iteration 0, return issues."""
-        from watch_skill.loop import loop_start as start
-
-        try:
-            state = start(
-                req.target, req.pass_criteria, script=req.script,
-                max_iterations=req.max_iterations, duration_seconds=req.duration,
-            )
-        except WatchSkillError as exc:
-            raise _http_error(exc) from exc
-        return _loop_response(state)
-
-    @app.post("/v1/loops/{loop_id}/iterate", tags=["loop"])
-    def loop_iterate(loop_id: str) -> dict[str, Any]:
-        """Re-capture + re-critique after the caller applied fixes."""
-        from watch_skill.loop import loop_iterate as iterate
-
-        try:
-            state = iterate(loop_id)
-        except WatchSkillError as exc:
-            raise _http_error(exc) from exc
-        return _loop_response(state)
-
-    @app.get("/v1/loops/{loop_id}", tags=["loop"])
-    def loop_status(loop_id: str) -> dict[str, Any]:
-        """Persisted loop state (status, per-iteration critiques, artifacts)."""
-        from watch_skill.loop import loop_status as status
-
-        try:
-            state = status(loop_id)
-        except WatchSkillError as exc:
-            raise _http_error(exc) from exc
-        return _loop_response(state)
 
     return app
 

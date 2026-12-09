@@ -15,7 +15,6 @@ ENTRY_POINT = str(SRC_DIR / "watch_skill" / "surfaces" / "cli" / "main.py")
 
 datas = [
     (str(SRC_DIR / "watch_skill" / "vision" / "prices.json"), "watch_skill/vision"),
-    (str(SRC_DIR / "watch_skill" / "surfaces" / "mcp" / "static" / "workspace.html"), "watch_skill/surfaces/mcp/static"),
 ]
 
 # Targeted data files
@@ -72,8 +71,6 @@ hiddenimports = [
     "watch_skill.vision.registry",
     "watch_skill.batch",
     "watch_skill.viewer",
-    "watch_skill.workspace",
-    "watch_skill.workspace_root",
     "certifi",
     "packaging",
     "packaging.version",
@@ -94,7 +91,6 @@ hiddenimports = [
 # Add targeted submodules (engine + MCP server + runtime deps)
 for _pkg in (
     "watch_skill.acquire",
-    "watch_skill.actions",
     "watch_skill.answer",
     "watch_skill.entities",
     "watch_skill.extract",
@@ -102,16 +98,10 @@ for _pkg in (
     "watch_skill.jobs",
     "watch_skill.lessons",
     "watch_skill.library",
-    "watch_skill.live",
-    "watch_skill.loop",
     "watch_skill.models",
-    "watch_skill.observer",
-    "watch_skill.operate",
     "watch_skill.perceive",
     "watch_skill.surfaces.mcp",
-    "watch_skill.triggers",
     "watch_skill.update_engine",
-    "watch_skill.verify",
     "fastmcp",
     "mcp",
     "anyio",

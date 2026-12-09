@@ -92,43 +92,8 @@ DELIBERATE: dict[tuple[str, str], str] = {
         "a control proving the release-surface gate fires on a personal path",
     ("tests/test_release_surface.py", "maintainer drive"):
         "a control proving the release-surface gate fires on a maintainer drive",
-    ("workspace/tests/release-surface.test.mjs", "stale npm scope"):
-        "the same controls, on the half of the gate that reads the documents",
-    ("workspace/tests/release-surface.test.mjs", "maintainer home"):
-        "the same controls, on the half of the gate that reads the documents",
-    ("workspace/tests/release-surface.test.mjs", "maintainer drive"):
-        "the same controls, on the half of the gate that reads the documents",
     ("tests/bench/test_video_backend_adapter.py", "bearer authorization header"):
         "a parametrised fixture proving the redactor catches an Authorization header",
-    ("workspace/tests/first-publish.test.mjs", "bearer authorization header"):
-        "a fabricated Authorization header proving first-publish.mjs sanitizes npm's "
-        "own diagnostics before they reach a console or a release state file",
-    ("workspace/tests/execution-observation.test.mjs", "bearer authorization header"):
-        "fixtures proving the execution ledger strips a credential out of a shell "
-        "command line before the record is stored",
-    ("workspace/tests/execution-observation.test.mjs", "github token"):
-        "the same fixture set, for the token shape a redactor is most often asked "
-        "about and most often misses",
-    ("workspace/tests/tenancy.test.mjs", "private key block"):
-        "a fixture proving looksLikeSecret() catches a private key header",
-    ("workspace/tests/content-identity.test.mjs", "maintainer drive"):
-        "a hostile input proving no filesystem path reaches a client record",
-    ("workspace/tests/read-plane-gateway.test.mjs", "maintainer drive"):
-        "a hostile input proving the read plane strips paths",
-    ("workspace/tests/library-index.test.mjs", "maintainer drive"):
-        "hostile inputs proving the index stores no absolute path",
-    ("workspace/tests/library-index.test.mjs", "maintainer home"):
-        "hostile inputs proving the index stores no absolute path",
-    ("workspace/tests/library-index.test.mjs", "posix home path"):
-        "hostile inputs proving the index stores no absolute path",
-    ("workspace/tests/stub-classification.test.mjs", "posix home path"):
-        "a synthetic path proving the request classifier reports absolute paths",
-    ("workspace/scripts/verify-portability.mjs", "maintainer drive"):
-        "the gate that detects drive letters, which has to contain one to match it",
-    ("workspace/scripts/lib/manual-paths.mjs", "maintainer drive"):
-        "a module comment recording the default this file exists to have removed",
-    ("workspace/scripts/ocr-corpus.py", "maintainer drive"):
-        "a module comment recording the argument this script no longer requires",
     # The scanners themselves, which cannot state a rule without containing
     # the shape it matches. Per rule, so a file that legitimately holds a
     # certificate header is not thereby allowed to hold a live API key --
@@ -139,34 +104,6 @@ DELIBERATE: dict[tuple[str, str], str] = {
         "this scanner's own rule for an encrypted private key header",
     ("scripts/secret_scan.py", "stale npm scope"):
         "this scanner's own rule for the scope this project stopped publishing under",
-    ("workspace/scripts/verify-publishable.mjs", "stale npm scope"):
-        "the publishable gate refuses the old scope by name",
-    ("workspace/scripts/verify-tracked-artifacts.mjs", "maintainer home"):
-        "the tracked-artifacts gate matches this path shape, so it contains one",
-    ("workspace/scripts/verify-tracked-artifacts.mjs", "posix home path"):
-        "the tracked-artifacts gate matches this path shape, so it contains one",
-    ("workspace/scripts/verify-tracked-artifacts.mjs", "maintainer drive"):
-        "the tracked-artifacts gate matches this path shape, so it contains one",
-    ("workspace/scripts/verify-tracked-artifacts.mjs", "stale npm scope"):
-        "the tracked-artifacts gate refuses the old scope by name",
-    ("workspace/tests/tracked-artifacts.test.mjs", "maintainer home"):
-        "synthetic paths in the positive controls that prove that gate fires",
-    ("workspace/tests/tracked-artifacts.test.mjs", "stale npm scope"):
-        "a synthetic package name in the positive control for the scope rule",
-    ("workspace/tests/path-privacy.test.mjs", "maintainer home"):
-        "synthetic roots the redaction tests redact; the user is `someone`",
-    ("workspace/tests/path-privacy.test.mjs", "posix home path"):
-        "synthetic roots the redaction tests redact; the user is `someone`",
-    ("workspace/tests/process-boundary.test.mjs", "npm token"):
-        "a synthetic npm token (all `a`s) proving the env filter drops it",
-    ("workspace/tests/process-boundary.test.mjs", "maintainer home"):
-        "a synthetic profile path asserted never to reach a provider",
-    ("workspace/tests/process-boundary.test.mjs", "posix home path"):
-        "a synthetic profile path asserted never to reach a provider",
-    ("tests/surfaces/test_bridge.py", "maintainer home"):
-        "synthetic paths proving the Bridge redacts before framing",
-    ("tests/surfaces/test_bridge.py", "posix home path"):
-        "synthetic paths proving the Bridge redacts before framing",
     # The positive-control file: one synthetic value per rule, which is
     # what makes it trip every rule. Listed per rule rather than as one
     # file-wide entry, because this is precisely the file where giving

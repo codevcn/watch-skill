@@ -34,10 +34,11 @@ def test_openapi_spec_covers_every_operation(client: TestClient) -> None:
     paths = spec["paths"]
     for expected in (
         "/v1/watch", "/v1/ask", "/v1/videos/{video}/moment", "/v1/search",
-        "/v1/videos", "/v1/capture", "/v1/loops", "/v1/loops/{loop_id}/iterate",
-        "/v1/loops/{loop_id}", "/v1/doctor",
+        "/v1/videos", "/v1/jobs", "/v1/doctor",
     ):
         assert expected in paths, f"missing {expected} in OpenAPI spec"
+    for removed in ("/v1/capture", "/v1/loops", "/v1/live", "/v1/verify", "/v1/capture-capabilities"):
+        assert removed not in paths, f"removed route still exposed: {removed}"
 
 
 def test_bearer_auth_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -60,10 +61,10 @@ def test_unknown_video_maps_to_404(client: TestClient) -> None:
     assert body["fix"]
 
 
-def test_unknown_loop_maps_to_404(client: TestClient) -> None:
-    response = client.get("/v1/loops/nope")
-    assert response.status_code == 404
-    assert response.json()["detail"]["error"] == "loop.not_found"
+def test_removed_loop_and_live_routes_are_absent(client: TestClient) -> None:
+    assert client.get("/v1/loops/nope").status_code == 404
+    assert client.get("/v1/live").status_code == 404
+    assert client.get("/v1/capture-capabilities").status_code == 404
 
 
 def test_watch_then_ask_roundtrip(client: TestClient, sample_video: Path) -> None:

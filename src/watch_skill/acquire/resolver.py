@@ -4,9 +4,7 @@ Chain for network sources (each hop logs why the previous one failed):
 yt-dlp -> (auto-update + retry, inside ytdlp.download) -> self-hosted cobalt
 (only when WATCHSKILL_COBALT_API_URL is set — the public instance requires
 auth) -> direct ffmpeg pull. Direct/manifest URLs try yt-dlp first too (it handles
-both), with ffmpeg as the reliable second step. Screen/window capture is
-provided by ``watch_skill.loop.capture`` (Milestone 3) — the resolver returns
-a structured error pointing there until then.
+both), with ffmpeg as the reliable second step.
 """
 from __future__ import annotations
 
@@ -158,9 +156,10 @@ def acquire(
 
     if kind in (SourceKind.SCREEN, SourceKind.WINDOW):
         raise AcquisitionError(
-            "screen/window capture is provided by the loop module",
-            code="acquire.capture_required",
-            fix="use `watch-skill capture` / the capture() API (Milestone 3)",
+            "live screen/window capture is not supported in Watch Skill 2.0",
+            code="acquire.unsupported_live_capture",
+            fix="record the screen or window to a local video file first, then "
+            "pass that video file path to `watch-skill watch`",
             details={"source": source, "kind": kind.value},
         )
 

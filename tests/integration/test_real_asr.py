@@ -18,10 +18,7 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
-import textwrap
-import time
 from pathlib import Path
 
 import pytest
@@ -134,129 +131,7 @@ def test_segments_carry_usable_timestamps(speech_fixture: dict) -> None:
     assert all(w.end >= w.start for w in words)
 
 
-# --- the live pipeline, driven by the real model ------------------------------
-
-
-@requires_model
-def test_real_asr_produces_speech_events_before_the_stream_ends(
-    speech_fixture: dict, isolated_settings: Path, tmp_path: Path
-) -> None:
-    """The whole live path with a real recogniser rather than a fixture one."""
-    from watch_skill.live import session as live_session
-    from watch_skill.live.asr import LocalWhisperASR
-    from watch_skill.live.types import LiveEventType
-
-    # Looped to ~33s. The property under test is real, but it needs a source
-    # longer than model-load plus one utterance window (4s) for anyone to
-    # observe it — an 8s clip ends while the first utterance is still with the
-    # recogniser, which would fail the test for a reason that is not a defect.
-    clip = _wrap_audio_as_video(speech_fixture["path"], tmp_path, repeats=4)
-    session = live_session.start_live(
-        str(clip), kind="file_replay", fps=1.0, asr_backend=LocalWhisperASR("tiny"),
-    )
-    try:
-        seen: dict[str, object] = {}
-        deadline = time.monotonic() + 90
-        speech: list = []
-        while time.monotonic() < deadline:
-            events = live_session.observe(session.session_id, limit=200)["events"]
-            speech = [e for e in events
-                      if e["type"] == LiveEventType.SPEECH.value]
-            if speech:
-                runner = live_session.running_session(session.session_id)
-                seen["running"] = bool(
-                    runner and runner._source and runner._source.running
-                )
-                break
-            time.sleep(0.1)
-
-        assert speech, (
-            "no speech event from the real model; asr status="
-            f"{live_session.status(session.session_id).get('detectors', {}).get('asr')}"
-        )
-        assert seen.get("running"), "speech only surfaced after the source ended"
-        assert speech[0]["detector"] == "faster-whisper", (
-            "the event does not name the real backend"
-        )
-        text = " ".join(e["summary"] for e in speech).lower()
-        assert any(word in text for word in ("checkout", "total", "server", "page")), (
-            f"the real model recognised nothing recognisable: {text!r}"
-        )
-    finally:
-        live_session.stop_live(session.session_id)
-
-
-@requires_model
-def test_cancelling_during_active_recognition_stops_promptly(
-    speech_fixture: dict, tmp_path: Path
-) -> None:
-    """Stop must land while the model is working, not after it finishes."""
-    from watch_skill.live import session as live_session
-    from watch_skill.live.asr import LocalWhisperASR
-    from watch_skill.live.types import LiveState
-
-    clip = _wrap_audio_as_video(speech_fixture["path"], tmp_path, repeats=4)
-    session = live_session.start_live(
-        str(clip), kind="file_replay", fps=1.0, asr_backend=LocalWhisperASR("tiny"),
-    )
-    # Let recognition actually begin before pulling the plug.
-    time.sleep(6.0)
-    started = time.monotonic()
-    live_session.stop_live(session.session_id)
-    elapsed = time.monotonic() - started
-
-    assert elapsed < 30, f"stop took {elapsed:.1f}s while ASR was running"
-    assert live_session.get_session(session.session_id).state in (
-        LiveState.STOPPED, LiveState.FINALIZED,
-    )
-
-
-@requires_model
-def test_real_transcript_survives_finalisation_into_another_process(
-    speech_fixture: dict, isolated_settings: Path, tmp_path: Path
-) -> None:
-    from watch_skill.live import session as live_session
-    from watch_skill.live.asr import LocalWhisperASR
-    from watch_skill.live.finalize import finalize_session
-    from watch_skill.live.types import LiveEventType
-    from watch_skill.models import get_registry
-
-    clip = _wrap_audio_as_video(speech_fixture["path"], tmp_path)
-    session = live_session.start_live(
-        str(clip), kind="file_replay", fps=1.0, asr_backend=LocalWhisperASR("tiny"),
-    )
-    deadline = time.monotonic() + 90
-    while time.monotonic() < deadline:
-        events = live_session.observe(session.session_id, limit=200)["events"]
-        if any(e["type"] == LiveEventType.SPEECH.value for e in events):
-            break
-        time.sleep(0.2)
-    live_session.stop_live(session.session_id)
-    video_id = finalize_session(session.session_id)
-
-    # The child needs the memory this process is still holding.
-    get_registry().release_all()
-
-    probe = tmp_path / "probe.py"
-    probe.write_text(textwrap.dedent(f"""
-        import json, sys
-        sys.path.insert(0, {REPO_SRC!r})
-        from watch_skill.index.retrieval import ask_video
-        ctx = ask_video({video_id!r}, "checkout total")
-        text = " ".join(h.get("text", "") for h in ctx["hits"]).lower()
-        print(json.dumps({{"hits": len(ctx["hits"]), "text": text[:400]}}))
-    """), encoding="utf-8")
-    result = subprocess.run(
-        [sys.executable, str(probe)],
-        env={**os.environ, "WATCHSKILL_DATA_DIR": str(isolated_settings)},
-        capture_output=True, text=True, timeout=600,
-    )
-    assert result.returncode == 0, result.stderr[-2000:]
-    payload = json.loads(result.stdout.strip().splitlines()[-1])
-    assert payload["hits"] > 0
-    assert "checkout" in payload["text"] or "total" in payload["text"], (
-        f"the real transcript did not survive: {payload['text']!r}"
-    )
+# --- network isolation --------------------------------------------------------
 
 
 @requires_model
@@ -264,8 +139,7 @@ def test_real_asr_sends_nothing_over_the_network(speech_fixture: dict) -> None:
     """Local means local. A recogniser that phones home is not local-first."""
     import socket
 
-    from watch_skill.live.asr import LocalWhisperASR
-    from watch_skill.live.audio import Utterance
+    from watch_skill.transcribe.local import transcribe_local
 
     calls: list = []
     original = socket.socket.connect
@@ -274,39 +148,11 @@ def test_real_asr_sends_nothing_over_the_network(speech_fixture: dict) -> None:
         calls.append(address)
         raise AssertionError(f"outbound connection attempted: {address!r}")
 
-    with open(speech_fixture["path"], "rb") as handle:
-        handle.seek(44)  # past the WAV header
-        pcm = handle.read()
-
     socket.socket.connect = guard
     try:
-        piece = LocalWhisperASR("tiny").transcribe(
-            Utterance(session_id="s", index=1, pcm=pcm, media_ts=0.0)
-        )
+        transcript = transcribe_local(speech_fixture["path"], model_size="tiny")
     finally:
         socket.socket.connect = original
 
     assert calls == [], f"the local ASR path made {len(calls)} outbound calls"
-    assert piece is not None and piece.text.strip()
-
-
-# --- helpers ------------------------------------------------------------------
-
-
-def _wrap_audio_as_video(audio: Path, tmp_path: Path, repeats: int = 1) -> Path:
-    """Mux the speech onto a plain colour video so it is a live A/V source."""
-    from watch_skill.health.binaries import require_binary
-
-    ffmpeg = str(require_binary("ffmpeg"))
-    out = tmp_path / "speech clip.mp4"
-    args = [ffmpeg, "-y", "-loglevel", "error"]
-    if repeats > 1:
-        args += ["-stream_loop", str(repeats - 1)]
-    args += [
-        "-i", str(audio),
-        "-f", "lavfi", "-i", "color=c=navy:s=320x180:r=5",
-        "-map", "1:v", "-map", "0:a", "-c:v", "libx264", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-shortest", str(out),
-    ]
-    subprocess.run(args, check=True, capture_output=True, timeout=300)
-    return out
+    assert transcript.segments and transcript.full_text().strip()

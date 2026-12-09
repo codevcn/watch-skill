@@ -1,8 +1,8 @@
-"""Disk housekeeping: bounded caches, bounded loop archives, orphan removal.
+"""Disk housekeeping: bounded caches and orphan removal.
 
 ``watch-skill clean`` keeps a long-lived install healthy on small disks:
-the download cache already LRU-evicts on write, but loops and orphaned frame
-dirs only grow — this is their garbage collector.
+the download cache already LRU-evicts on write, and orphaned frame
+dirs are collected when their index entry no longer exists.
 """
 from __future__ import annotations
 
@@ -11,8 +11,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from watch_skill.config import get_settings
-
-DEFAULT_LOOPS_KEEP = 10
 
 
 @dataclass
@@ -69,25 +67,6 @@ def clean_cache(all_entries: bool = False, dry_run: bool = False) -> CleanReport
         size = _dir_size(entry)
         _remove(entry, report, dry_run)
         total -= size
-    return report
-
-
-def clean_loops(keep: int = DEFAULT_LOOPS_KEEP, dry_run: bool = False) -> CleanReport:
-    """Keep only the ``keep`` most recent loop directories."""
-    report = CleanReport()
-    loops_dir = get_settings().loops_dir
-    if not loops_dir.is_dir():
-        return report
-    loops = sorted(
-        (d for d in loops_dir.iterdir() if d.is_dir()),
-        key=lambda d: d.stat().st_mtime,
-        reverse=True,
-    )
-    for i, loop in enumerate(loops):
-        if i < keep:
-            report.kept.append(str(loop))
-        else:
-            _remove(loop, report, dry_run)
     return report
 
 

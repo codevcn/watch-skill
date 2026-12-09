@@ -49,10 +49,8 @@ def test_new_tools_registered() -> None:
 
     names = asyncio.run(_list())
     assert {"report_mistake", "stats"} <= names
-    # COMPAT: every v0.5 tool still present under its old name
     assert {"watch_video", "ask_video", "get_moment", "search_videos",
-            "list_videos", "capture", "loop_start", "loop_iterate",
-            "loop_status", "doctor", "get_status"} <= names
+            "list_videos", "doctor", "get_status"} <= names
 
 
 def test_ask_video_is_text_first(indexed: str) -> None:

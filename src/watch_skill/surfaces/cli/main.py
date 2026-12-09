@@ -335,26 +335,6 @@ def serve(
 
 
 @app.command()
-def bridge(
-    max_in_flight: int = typer.Option(
-        4, "--max-in-flight", min=1, max=32,
-        help="Concurrent requests served before the Bridge refuses more.",
-    ),
-) -> None:
-    """Serve the Bridge protocol on stdin/stdout for an embedding Host.
-
-    Not an interactive command. A Host (DeepWatch) spawns it as a child process
-    and speaks Content-Length-framed JSON-RPC 2.0 to it. stdout carries
-    protocol frames and nothing else; diagnostics go to stderr.
-    """
-    from watch_skill.surfaces.bridge import serve as bridge_serve
-
-    code = bridge_serve(max_in_flight=max_in_flight)
-    if code != 0:
-        raise typer.Exit(code=code) from None
-
-
-@app.command()
 def api(
     host: str = typer.Option("127.0.0.1", "--host"),
     port: int = typer.Option(8748, "--port"),
@@ -603,207 +583,44 @@ def plan(
     ))
 
 
-models_app = typer.Typer(help="Local model cache: inspect and bootstrap.")
+models_app = typer.Typer(help="Local model cache: inspect loaded and cached weights.")
 app.add_typer(models_app, name="models")
 
 
 @models_app.command("status")
 def models_status_cmd() -> None:
-    """What this machine could run, and what is already downloaded."""
-    from watch_skill.models.bootstrap import preflight, receipt
+    """Inspect managed video analysis models and cached weights on disk."""
+    from watch_skill.config import get_settings
+    from watch_skill.models import get_registry, register_builtin_models
 
-    payload = preflight().to_dict()
-    payload["receipt"] = receipt()
-    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    register_builtin_models()
+    settings = get_settings()
+    models_dir = settings.models_dir
+    cached: list[dict[str, object]] = []
+    total_bytes = 0
+    if models_dir.is_dir():
+        for entry in sorted(models_dir.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink():
+                continue
+            if entry.is_file():
+                size = entry.stat().st_size
+            elif entry.is_dir():
+                size = sum(
+                    f.stat().st_size
+                    for f in entry.rglob("*")
+                    if f.is_file() and not f.is_symlink()
+                )
+            else:
+                continue
+            total_bytes += size
+            cached.append({"name": entry.name, "bytes": size})
 
-
-@models_app.command("bootstrap-vlm")
-def models_bootstrap_vlm_cmd(
-    force: bool = typer.Option(False, "--force", help="Re-download if present."),
-    dry_run: bool = typer.Option(False, "--dry-run", help="Check only."),
-) -> None:
-    """Download the local vision model. Explicit, opt-in, one model.
-
-    Nothing else in Watch Skill downloads a model. This refuses rather than
-    fills the disk: a half-downloaded model on a full disk is worse than none.
-    """
-    from watch_skill.errors import WatchSkillError
-    from watch_skill.models.bootstrap import bootstrap
-
-    try:
-        print(json.dumps(bootstrap(force=force, dry_run=dry_run), indent=2))
-    except WatchSkillError as exc:
-        print(json.dumps(exc.to_dict(), indent=2))
-        raise typer.Exit(code=1) from None
-
-
-live_app = typer.Typer(help="Watch something as it happens.")
-app.add_typer(live_app, name="live")
-
-
-@app.command("capture-capabilities")
-def capture_capabilities_cmd() -> None:
-    """What this machine can actually record, and how each answer was checked."""
-    from watch_skill.live import capability_matrix
-
-    print(json.dumps(capability_matrix(), indent=2, ensure_ascii=False))
-
-
-@live_app.command("start")
-def live_start_cmd(
-    target: str = typer.Argument(
-        ..., help="File path (replayed live), stream URL, or page URL for --kind browser."),
-    kind: str = typer.Option("file_replay", "--kind",
-                             help="file_replay | stream | browser | window"),
-    profile: str = typer.Option("local-lite", "--profile"),
-    fps: float = typer.Option(2.0, "--fps", help="Analysis frame rate."),
-    buffer_seconds: float = typer.Option(120.0, "--buffer"),
-    follow: bool = typer.Option(False, "--follow", help="Stream events until it ends."),
-    allow_local: bool = typer.Option(
-        False, "--allow-local",
-        help="Let a browser session open loopback URLs — your own dev server. "
-             "Off by default; cloud metadata endpoints stay refused either way."),
-    allowed_host: list[str] = typer.Option(
-        [], "--allowed-host",
-        help="Restrict a browser session to these hosts. Repeatable."),
-) -> None:
-    """Start a live session. --follow prints events as they happen."""
-    from watch_skill.errors import WatchSkillError
-    from watch_skill.live import observe, start_live, stop_live
-
-    try:
-        session = start_live(target, kind=kind, profile=profile, fps=fps,
-                             buffer_seconds=buffer_seconds,
-                             allow_local=allow_local,
-                             allowed_hosts=list(allowed_host) or None)
-    except WatchSkillError as exc:
-        print(json.dumps(exc.to_dict(), indent=2))
-        raise typer.Exit(code=1) from None
-
-    if not follow:
-        print(json.dumps(session.to_public(), indent=2, ensure_ascii=False))
-        return
-
-    cursor = ""
-    try:
-        while True:
-            batch = observe(session.session_id, cursor=cursor or None,
-                            timeout_seconds=2.0)
-            for event in batch["events"]:
-                print(f"{event['media_ts']:8.2f}s  {event['type']:<22} "
-                      f"{event['summary']}")
-            cursor = batch["next_cursor"]
-            if batch["state"] not in ("running", "starting", "paused"):
-                break
-    except KeyboardInterrupt:
-        stop_live(session.session_id, reason="interrupted by operator")
-        print("\nstopped.")
-
-
-@live_app.command("observe")
-def live_observe_cmd(
-    session_id: str = typer.Argument(...),
-    cursor: str = typer.Option("", "--cursor"),
-    limit: int = typer.Option(50, "--limit"),
-    wait: float = typer.Option(0.0, "--wait", help="Long-poll seconds."),
-) -> None:
-    """Read events after a cursor. Repeating a cursor is idempotent."""
-    from watch_skill.errors import WatchSkillError
-    from watch_skill.live import observe
-
-    try:
-        print(json.dumps(observe(session_id, cursor=cursor or None, limit=limit,
-                                 timeout_seconds=wait), indent=2, ensure_ascii=False))
-    except WatchSkillError as exc:
-        print(json.dumps(exc.to_dict(), indent=2))
-        raise typer.Exit(code=1) from None
-
-
-@live_app.command("ask")
-def live_ask_cmd(
-    session_id: str = typer.Argument(...),
-    question: str = typer.Argument(...),
-    scope: str = typer.Option("recent", "--scope", help="now | recent | session"),
-    seconds: float = typer.Option(30.0, "--seconds"),
-) -> None:
-    """Ask what is happening, answered with media timestamps."""
-    from watch_skill.errors import WatchSkillError
-    from watch_skill.live import ask_live
-
-    try:
-        print(json.dumps(ask_live(session_id, question, scope=scope, seconds=seconds),
-                         indent=2, ensure_ascii=False))
-    except WatchSkillError as exc:
-        print(json.dumps(exc.to_dict(), indent=2))
-        raise typer.Exit(code=1) from None
-
-
-@live_app.command("aligned")
-def live_aligned_cmd(
-    session_id: str = typer.Argument(...),
-    media_ts: float = typer.Argument(..., help="The moment to anchor on."),
-    window: float = typer.Option(2.0, "--window"),
-) -> None:
-    """What every stream observed around one moment."""
-    from watch_skill.errors import WatchSkillError
-    from watch_skill.live import aligned_evidence
-
-    try:
-        payload = aligned_evidence(session_id, media_ts, window=window)
-    except WatchSkillError as exc:
-        print(json.dumps(exc.to_dict(), indent=2))
-        raise typer.Exit(code=1) from None
-    print(json.dumps(payload, indent=2, ensure_ascii=False))
-
-
-@live_app.command("timeline")
-def live_timeline_cmd(
-    session_id: str = typer.Argument(...),
-    window: float = typer.Option(2.0, "--window"),
-) -> None:
-    """A correlated account of the session: observation and inference, apart."""
-    from watch_skill.errors import WatchSkillError
-    from watch_skill.live.fusion import fuse_session
-
-    try:
-        payload = fuse_session(session_id, window=window)
-    except WatchSkillError as exc:
-        print(json.dumps(exc.to_dict(), indent=2))
-        raise typer.Exit(code=1) from None
-    print(json.dumps(payload, indent=2, ensure_ascii=False))
-
-
-@live_app.command("status")
-def live_status_cmd(session_id: str = typer.Argument("")) -> None:
-    """One session's health, or every live session on this machine."""
-    from watch_skill.errors import WatchSkillError
-    from watch_skill.live import list_live, status
-
-    try:
-        payload = status(session_id) if session_id else {"sessions": list_live()}
-    except WatchSkillError as exc:
-        print(json.dumps(exc.to_dict(), indent=2))
-        raise typer.Exit(code=1) from None
-    print(json.dumps(payload, indent=2, ensure_ascii=False))
-
-
-@live_app.command("stop")
-def live_stop_cmd(
-    session_id: str = typer.Argument(...),
-    finalize: bool = typer.Option(True, "--finalize/--no-finalize"),
-) -> None:
-    """Stop a session; finalize turns its pinned evidence into indexed memory."""
-    from watch_skill.errors import WatchSkillError
-    from watch_skill.live import stop_live
-    from watch_skill.live.finalize import finalize_session
-
-    try:
-        payload = stop_live(session_id)
-        if finalize:
-            payload["finalized_video_id"] = finalize_session(session_id)
-    except WatchSkillError as exc:
-        print(json.dumps(exc.to_dict(), indent=2))
-        raise typer.Exit(code=1) from None
+    payload = {
+        "models_dir": str(models_dir),
+        "total_bytes": total_bytes,
+        "cached": cached,
+        "managed": get_registry().status(),
+    }
     print(json.dumps(payload, indent=2, ensure_ascii=False))
 
 
@@ -881,102 +698,6 @@ def jobs_recover_cmd() -> None:
     from watch_skill import jobs
 
     print(json.dumps({"recovered": jobs.recover_stale_leases()}, indent=2))
-
-
-verify_app = typer.Typer(help="Deterministic verification contracts and evidence.")
-app.add_typer(verify_app, name="verify")
-
-
-@verify_app.command("run")
-def verify_run_cmd(
-    contract_path: Path = typer.Argument(..., help="JSON file holding the contract."),
-    working_dir: Path = typer.Option(Path("."), "--dir", help="Bounded working directory."),
-    in_process: bool = typer.Option(
-        False, "--in-process",
-        help="Run checks here instead of an isolated child process (weaker assurance).",
-    ),
-) -> None:
-    """Freeze a contract if needed, run its checks, write a bound evidence bundle."""
-    from pydantic import ValidationError
-
-    from watch_skill.errors import WatchSkillError
-    from watch_skill.verify import VerificationContract, verify_run
-
-    try:
-        # utf-8-sig: Notepad, PowerShell's Set-Content, and Excel all write a
-        # BOM, and a contract is a file a human authors on whatever they have.
-        contract = VerificationContract.model_validate_json(
-            contract_path.read_text(encoding="utf-8-sig")
-        )
-    except (OSError, ValidationError) as exc:
-        print(json.dumps({
-            "error": "verify.contract_unreadable",
-            "message": f"could not read a contract from {contract_path}",
-            "fix": "check the file is JSON with `contract_id`, `title`, and a "
-                   "`checks` list; `watch-skill verify checks` lists the types",
-            "details": {"reason": str(exc)[:600]},
-        }, indent=2))
-        raise typer.Exit(code=1) from None
-    try:
-        if not contract.frozen:
-            contract = contract.freeze(created_by="cli")
-        bundle, attestation = verify_run(
-            contract,
-            working_dir=working_dir,
-            # Read off the contract, never off a flag. A permission granted at
-            # the command line would not be covered by the digest, so a run
-            # could reach somewhere the frozen contract never agreed to.
-            allowed_origins=list(contract.allowed_origins),
-            isolated=not in_process,
-        )
-    except WatchSkillError as exc:
-        print(json.dumps(exc.to_dict(), indent=2))
-        raise typer.Exit(code=1) from None
-    print(json.dumps({
-        "run_id": bundle.run_id,
-        "verdict": bundle.verdict,
-        "assurance": bundle.assurance,
-        "limitations": bundle.limitations,
-        "signature_status": attestation.signature_status,
-        "checks": [
-            {"id": r.check_id, "status": r.status.value, "required": r.required,
-             "summary": r.summary}
-            for r in bundle.check_results
-        ],
-    }, indent=2, ensure_ascii=False))
-    raise typer.Exit(code=0 if bundle.verdict == "pass" else 1)
-
-
-@verify_app.command("show")
-def verify_show_cmd(run_id: str = typer.Argument(...)) -> None:
-    """Re-read a recorded run, re-checking its attestation on the way out."""
-    from watch_skill.errors import WatchSkillError
-    from watch_skill.verify import load_run
-
-    try:
-        _, bundle, attestation = load_run(run_id)
-    except WatchSkillError as exc:
-        print(json.dumps(exc.to_dict(), indent=2))
-        raise typer.Exit(code=1) from None
-    payload = bundle.model_dump(mode="json")
-    payload["attestation"] = attestation.model_dump(mode="json")
-    print(json.dumps(payload, indent=2, ensure_ascii=False))
-
-
-@verify_app.command("list")
-def verify_list_cmd() -> None:
-    """Every verification run recorded on this machine, newest first."""
-    from watch_skill.verify import list_runs
-
-    print(json.dumps(list_runs(), indent=2, ensure_ascii=False))
-
-
-@verify_app.command("checks")
-def verify_checks_cmd() -> None:
-    """The check types this build can actually run."""
-    from watch_skill.verify import SUPPORTED_CHECK_TYPES
-
-    print(json.dumps(list(SUPPORTED_CHECK_TYPES), indent=2))
 
 
 @app.command()
@@ -1158,153 +879,53 @@ def _write_chart(result, directory: Path) -> None:
 
 @bench_app.command("video-backend")
 def bench_video_backend_cmd(
-    backend: str = typer.Argument("adversal", help="Which external backend to evaluate."),
-    fixtures: Path = typer.Option(
-        Path("benchmarks/video_backends/fixtures"), "--fixtures",
-        help="Ground-truth directory (manifest.json + generated media).",
-    ),
-    adversal_cli: str | None = typer.Option(
-        None, "--adversal-cli", help="Path to the adversal-cli executable."
-    ),
-    adversal_python: str | None = typer.Option(
-        None, "--adversal-python",
-        help="Interpreter adversal-cli is installed into, used to read its version.",
-    ),
-    runs: int = typer.Option(3, "--runs", help="Repeat the frame path this many times."),
-    baseline: bool = typer.Option(
-        True, "--baseline/--no-baseline", help="Also score Watch Skill on the same probes."
-    ),
-    poll_attempts: int = typer.Option(
-        0, "--poll", help="Poll a submitted job this many times before giving up."
-    ),
-    real_media: list[Path] = typer.Option(
-        None, "--real-media",
-        help="Also measure against a real local video (repeatable). No ground "
-             "truth is authored for it; the file supplies its own.",
-    ),
-    real_media_url: list[str] = typer.Option(
-        None, "--real-media-url",
-        help="Also exercise the URL acquisition path (repeatable). Needs a "
-             "--real-media reference copy to localize returned frames against.",
-    ),
-    real_probes: int = typer.Option(
-        30, "--real-probes", help="Timestamps to request per real video."
-    ),
-    analysis: list[str] = typer.Option(
-        None, "--analysis",
-        help="SOURCE=PATH — score the provider's written analysis for a video "
-             "Watch Skill has also indexed (repeatable).",
-    ),
-    call_timeout: float = typer.Option(
-        900.0, "--call-timeout",
-        help="Give up on one backend call after this many seconds. A tool that "
-             "never returns is a result; waiting forever is not.",
-    ),
-    work_dir: Path | None = typer.Option(
-        None, "--work-dir", help="Where to put downloaded frames (default: a temp dir)."
-    ),
-    raw: Path | None = typer.Option(
-        None, "--raw", help="Write the sanitized machine-readable result here."
-    ),
+    backend: str = typer.Argument("adversal", help="Stored backend report format to render/compare."),
     write: Path | None = typer.Option(None, "--write", help="Write the markdown report here."),
     from_raw: Path | None = typer.Option(
         None, "--from-raw",
-        help="Re-render the report from a previous run's raw JSON. Touches no "
-             "backend — the point is that every number is reproducible from it.",
+        help="Render and verify metrics from a previously saved raw JSON benchmark artifact.",
     ),
 ) -> None:
-    """Measure an external video backend against Watch Skill's evidence model.
+    """Render and score a saved external video-backend benchmark artifact.
 
-    Frames, timestamps, ordering, transcripts and failure semantics against a
-    generated fixture whose ground truth is exact. Nothing is estimated: a
-    path that needs credentials this machine does not have is reported as not
-    measured, never as a zero.
+    Live third-party video submission is disabled in the video engine runtime;
+    pass `--from-raw` with an existing JSON artifact to reproduce metrics and charts.
     """
-    import tempfile
-
     from watch_skill.bench.video_backends import report as vb_report
     from watch_skill.bench.video_backends import verdict as vb_verdict
-    from watch_skill.bench.video_backends.runner import (
-        evidence_matrix,
-        run_benchmark,
-        write_raw,
-    )
+    from watch_skill.bench.video_backends.runner import evidence_matrix, result_from_raw
 
     if backend != "adversal":
         print(f"unknown backend {backend!r} — only 'adversal' is implemented")
         raise typer.Exit(code=2)
 
-    if from_raw is not None:
-        from watch_skill.bench.video_backends.runner import result_from_raw
-
-        result = result_from_raw(json.loads(from_raw.read_text(encoding="utf-8")))
-        data = result.to_dict()
-        rows = evidence_matrix({
-            "frames_measured": bool(data.get("frame_identity")),
-            "pipeline_completed": bool(data.get("pipeline", {}).get("completed")),
-        })
-        gates = vb_verdict.evaluate(data, rows)
-        decision, reasons = vb_verdict.decide(gates)
-        markdown = vb_report.render(
-            result, verdict=decision, verdict_reasons=reasons, gates=gates
-        )
-        if write is not None:
-            write.parent.mkdir(parents=True, exist_ok=True)
-            write.write_text(markdown, encoding="utf-8")
-            print(f"written: {write}")
-            _write_chart(result, write.parent)
-        else:
-            print(markdown)
-        print(f"verdict: {decision} (re-rendered from {from_raw})")
-        return
-    if not (fixtures / "manifest.json").is_file():
-        print(
-            f"no ground truth at {fixtures} — run "
-            "benchmarks/video_backends/make_fixtures.py first"
-        )
+    if from_raw is None:
+        print(json.dumps({
+            "error": "policy.external_benchmark_disabled",
+            "message": "live third-party video submission has been removed from product runtime",
+            "fix": "pass `--from-raw <raw.json>` to render or compare saved benchmark results offline",
+        }, indent=2))
         raise typer.Exit(code=1)
 
-    from watch_skill.bench.video_backends.adapters.adversal_mcp import AdversalMcpAdapter
-
-    adapter = AdversalMcpAdapter(
-        executable=adversal_cli, python=adversal_python, timeout=call_timeout
+    result = result_from_raw(json.loads(from_raw.read_text(encoding="utf-8")))
+    data = result.to_dict()
+    rows = evidence_matrix({
+        "frames_measured": bool(data.get("frame_identity")),
+        "pipeline_completed": bool(data.get("pipeline", {}).get("completed")),
+    })
+    gates = vb_verdict.evaluate(data, rows)
+    decision, reasons = vb_verdict.decide(gates)
+    markdown = vb_report.render(
+        result, verdict=decision, verdict_reasons=reasons, gates=gates
     )
-
-    with tempfile.TemporaryDirectory(prefix="ws-video-backend-") as tmp:
-        target = work_dir if work_dir is not None else Path(tmp)
-        result = run_benchmark(
-            fixtures, adapter, work_dir=target, repeats=runs,
-            include_baseline=baseline, poll_attempts=poll_attempts,
-            real_media=[Path(p) for p in (real_media or [])],
-            real_media_urls=list(real_media_url or []),
-            real_media_probes=real_probes,
-            analysis_documents=dict(
-                pair.split("=", 1) for pair in (analysis or []) if "=" in pair
-            ) or None,
-        )
-        data = result.to_dict()
-        rows = evidence_matrix({
-            "frames_measured": bool(data.get("frame_identity")),
-            "pipeline_completed": bool(data.get("pipeline", {}).get("completed")),
-        })
-        gates = vb_verdict.evaluate(data, rows)
-        decision, reasons = vb_verdict.decide(gates)
-        markdown = vb_report.render(
-            result, verdict=decision, verdict_reasons=reasons, gates=gates
-        )
-
-        if raw is not None:
-            write_raw(result, raw)
-            print(f"raw: {raw}")
-        if write is not None:
-            write.parent.mkdir(parents=True, exist_ok=True)
-            write.write_text(markdown, encoding="utf-8")
-            print(f"written: {write}")
-            _write_chart(result, write.parent)
-        if write is None and raw is None:
-            print(markdown)
-        else:
-            print(f"\nverdict: {decision}")
+    if write is not None:
+        write.parent.mkdir(parents=True, exist_ok=True)
+        write.write_text(markdown, encoding="utf-8")
+        print(f"written: {write}")
+        _write_chart(result, write.parent)
+    else:
+        print(markdown)
+    print(f"verdict: {decision} (re-rendered from {from_raw})")
 
 
 library_app = typer.Typer(help="Cross-video memory: notes, synthesis, overview.")
@@ -1579,189 +1200,6 @@ def config_path_cmd(
     print(str(path.resolve()))
 
 
-loop_app = typer.Typer(help="THE LOOP: capture -> critique -> fix -> re-capture.")
-app.add_typer(loop_app, name="loop")
-
-
-def _print_loop_state(state) -> None:
-    from watch_skill.loop.reportfmt import format_loop_state
-
-    print(format_loop_state(state))
-
-
-@app.command()
-def capture(
-    target: str = typer.Argument(..., help="URL, screen:, window:<title>, or video file."),
-    duration: float = typer.Option(10.0, "--duration", help="Recording length in seconds."),
-    script_json: str | None = typer.Option(
-        None, "--script", help="Interaction script as JSON list of steps."
-    ),
-    out_dir: str | None = typer.Option(None, "--out-dir"),
-) -> None:
-    """Record a URL session / the screen / a window to video."""
-    import tempfile
-    from pathlib import Path
-
-    from watch_skill.errors import WatchSkillError
-    from watch_skill.loop import capture as run_capture
-
-    try:
-        script = json.loads(script_json) if script_json else None
-        dest = Path(out_dir) if out_dir else Path(tempfile.mkdtemp(prefix="watch-skill-capture-"))
-        result = run_capture(target, dest, script=script, duration_seconds=duration)
-    except WatchSkillError as exc:
-        print(json.dumps(exc.to_dict(), indent=2))
-        raise typer.Exit(code=1) from None
-    print(f"captured {result.kind}: {result.video_path}")
-
-
-@loop_app.command("start")
-def loop_start_cmd(
-    target: str = typer.Argument(...),
-    pass_criteria: str = typer.Argument(..., help="Natural-language pass criteria."),
-    script_json: str | None = typer.Option(None, "--script"),
-    max_iterations: int = typer.Option(5, "--max-iterations"),
-    duration: float = typer.Option(8.0, "--duration"),
-) -> None:
-    """Capture + critique the first iteration; prints loop_id and issues."""
-    from watch_skill.errors import WatchSkillError
-    from watch_skill.loop import loop_start
-
-    try:
-        script = json.loads(script_json) if script_json else None
-        state = loop_start(
-            target, pass_criteria, script=script,
-            max_iterations=max_iterations, duration_seconds=duration,
-        )
-    except WatchSkillError as exc:
-        print(json.dumps(exc.to_dict(), indent=2))
-        raise typer.Exit(code=1) from None
-    _print_loop_state(state)
-
-
-@loop_app.command("video-gen")
-def loop_video_gen_cmd(
-    spec: str = typer.Argument(..., help="What the generated video must show."),
-    generator_cmd: str = typer.Argument(..., help="Command that renders the video."),
-    output: str = typer.Option(..., "--output", help="Video file the command writes."),
-    pass_criteria: str | None = typer.Option(None, "--criteria", help="Overrides spec for the critic."),
-    workdir: str | None = typer.Option(None, "--workdir"),
-    max_iterations: int = typer.Option(5, "--max-iterations"),
-    timeout: float = typer.Option(600.0, "--timeout", help="Generator timeout (seconds)."),
-) -> None:
-    """Video-gen loop: run the generator, watch its render, critique vs spec."""
-    from watch_skill.errors import WatchSkillError
-    from watch_skill.loop import loop_video_gen
-
-    try:
-        state = loop_video_gen(
-            spec, generator_cmd, output, pass_criteria=pass_criteria,
-            workdir=workdir, max_iterations=max_iterations, timeout_seconds=timeout,
-        )
-    except WatchSkillError as exc:
-        print(json.dumps(exc.to_dict(), indent=2))
-        raise typer.Exit(code=1) from None
-    _print_loop_state(state)
-
-
-@loop_app.command("game")
-def loop_game_cmd(
-    target: str = typer.Argument(..., help="Canvas game URL, window:<title>, or screen:."),
-    pass_criteria: str = typer.Argument(...),
-    run_cmd: str | None = typer.Option(None, "--run", help="Command that launches the game/sim."),
-    script_json: str | None = typer.Option(None, "--script"),
-    duration: float = typer.Option(10.0, "--duration"),
-    max_iterations: int = typer.Option(5, "--max-iterations"),
-) -> None:
-    """Game/sim loop: record gameplay, critic detects visual glitches."""
-    from watch_skill.errors import WatchSkillError
-    from watch_skill.loop import loop_game
-
-    try:
-        script = json.loads(script_json) if script_json else None
-        state = loop_game(
-            target, pass_criteria, run_cmd=run_cmd, script=script,
-            duration_seconds=duration, max_iterations=max_iterations,
-        )
-    except WatchSkillError as exc:
-        print(json.dumps(exc.to_dict(), indent=2))
-        raise typer.Exit(code=1) from None
-    _print_loop_state(state)
-
-
-@loop_app.command("monitor")
-def loop_monitor_cmd(
-    source: str = typer.Argument(..., help="Folder of videos, or a live capture target."),
-    condition: str = typer.Argument(..., help="What to watch for, in plain language."),
-    interval: float = typer.Option(10.0, "--interval", help="Seconds between live checks."),
-    max_checks: int = typer.Option(10, "--max-checks"),
-    sample_seconds: float = typer.Option(5.0, "--sample-seconds"),
-) -> None:
-    """Watch a source until the condition appears; emits a structured event."""
-    from watch_skill.errors import WatchSkillError
-    from watch_skill.loop import loop_monitor
-
-    try:
-        result = loop_monitor(
-            source, condition, interval_seconds=interval,
-            max_checks=max_checks, sample_seconds=sample_seconds,
-        )
-    except WatchSkillError as exc:
-        print(json.dumps(exc.to_dict(), indent=2))
-        raise typer.Exit(code=1) from None
-    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
-
-
-@loop_app.command("iterate")
-def loop_iterate_cmd(loop_id: str = typer.Argument(...)) -> None:
-    """Re-capture + re-critique after you applied fixes; diffs vs previous."""
-    from watch_skill.errors import WatchSkillError
-    from watch_skill.loop import loop_iterate
-
-    try:
-        state = loop_iterate(loop_id)
-    except WatchSkillError as exc:
-        print(json.dumps(exc.to_dict(), indent=2))
-        raise typer.Exit(code=1) from None
-    _print_loop_state(state)
-
-
-@loop_app.command("status")
-def loop_status_cmd(loop_id: str = typer.Argument(...)) -> None:
-    """Show a loop's persisted state."""
-    from watch_skill.errors import WatchSkillError
-    from watch_skill.loop import loop_status
-
-    try:
-        state = loop_status(loop_id)
-    except WatchSkillError as exc:
-        print(json.dumps(exc.to_dict(), indent=2))
-        raise typer.Exit(code=1) from None
-    _print_loop_state(state)
-
-
-@loop_app.command("viewer")
-def loop_viewer_cmd(
-    loop_id: str = typer.Argument(...),
-    out: str | None = typer.Option(None, "--out", "-o", help="Output HTML path."),
-) -> None:
-    """Render one loop run as a self-contained page: every iteration, compared.
-
-    The before/after GIF shows that a verdict changed. This shows why — which
-    issue went away, which one appeared, and the frame the critic was looking
-    at when it said so.
-    """
-    from watch_skill.errors import WatchSkillError
-    from watch_skill.loop.viewer import generate_loop_viewer
-
-    try:
-        path = generate_loop_viewer(loop_id, out_path=out)
-    except WatchSkillError as exc:
-        print(json.dumps(exc.to_dict(), indent=2))
-        raise typer.Exit(code=1) from None
-    print(f"loop viewer written: {path}")
-
-
 @app.command()
 def setup(
     yes: bool = typer.Option(False, "--yes", "-y", help="Configure all detected agents without prompting."),
@@ -1953,37 +1391,34 @@ def setup_vision(
 def clean(
     cache: bool = typer.Option(False, "--cache", help="Evict the download cache to its size cap."),
     all_cache: bool = typer.Option(False, "--all-cache", help="Empty the download cache entirely."),
-    loops: bool = typer.Option(False, "--loops", help="Keep only the 10 most recent loops."),
-    keep_loops: int = typer.Option(10, "--keep-loops", help="How many recent loops to keep."),
     orphans: bool = typer.Option(False, "--orphans", help="Remove frame dirs for de-indexed videos."),
     cache_answers: bool = typer.Option(
         False, "--cache-answers", help="Clear the semantic answer cache."
     ),
-    everything: bool = typer.Option(False, "--all", help="Cache-to-cap + loops + orphans."),
+    everything: bool = typer.Option(False, "--all", help="Cache-to-cap + orphans."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Report only; delete nothing."),
 ) -> None:
-    """Reclaim disk: bounded cache, bounded loop archives, orphaned frames."""
-    from watch_skill.health.clean import clean_cache, clean_loops, clean_orphan_frames
+    """Reclaim disk: bounded download cache and orphaned frames."""
+    from watch_skill.health.clean import clean_cache, clean_orphan_frames
 
     if everything:
-        cache = loops = orphans = True
+        cache = orphans = True
     if cache_answers:
         from watch_skill.answer.cache import clear as clear_answers
 
         removed = 0 if dry_run else clear_answers()
         print(f"answer cache: {'would clear' if dry_run else 'cleared'} ({removed} rows)")
-        if not (cache or all_cache or loops or orphans):
+        if not (cache or all_cache or orphans):
             return
-    if not (cache or all_cache or loops or orphans):
+    if not (cache or all_cache or orphans):
         print(
             "Nothing selected. Use --all, or any of "
-            "--cache/--all-cache/--loops/--orphans/--cache-answers."
+            "--cache/--all-cache/--orphans/--cache-answers."
         )
         raise typer.Exit(code=1)
     total = 0
     for label, enabled, fn in (
         ("cache", cache or all_cache, lambda: clean_cache(all_entries=all_cache, dry_run=dry_run)),
-        ("loops", loops, lambda: clean_loops(keep=keep_loops, dry_run=dry_run)),
         ("orphan frames", orphans, lambda: clean_orphan_frames(dry_run=dry_run)),
     ):
         if not enabled:

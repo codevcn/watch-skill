@@ -45,7 +45,6 @@ EXPECTED_SDIST_TOP_LEVEL = {
     "skills",
     "templates",
     "commands",
-    "app",
     "scripts",
 }
 
@@ -170,13 +169,16 @@ class TestWheel:
         ]
         assert stray == [], f"the wheel carries files outside the package: {stray[:5]}"
 
-    def test_ships_the_bridge_surface(self, built) -> None:
-        """The surface DeepWatch spawns must be in the artifact it installs."""
-        wheel, _sdist = built
-        names = zipfile.ZipFile(wheel).namelist()
-        bridge = sorted(n for n in names if "surfaces/bridge/" in n)
-        assert len(bridge) >= 8, bridge
-        assert "watch_skill/surfaces/bridge/server.py" in bridge
+    def test_excludes_pruned_harness_modules(self, built) -> None:
+        wheel, sdist = built
+        wheel_names = zipfile.ZipFile(wheel).namelist()
+        sdist_names_list = sdist_names(sdist)
+        pruned = ("/loop/", "/live/", "/verify/", "/observer/", "/actions/",
+                  "/operate/", "/triggers/", "/surfaces/bridge/", "/workspace",
+                  "/app/")
+        for needle in pruned:
+            assert not any(needle in n for n in wheel_names), f"wheel leaks {needle}"
+            assert not any(needle in n for n in sdist_names_list), f"sdist leaks {needle}"
 
     def test_declares_the_cli_entry_point(self, built) -> None:
         wheel, _sdist = built

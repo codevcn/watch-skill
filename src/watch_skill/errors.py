@@ -104,12 +104,6 @@ class PolicyError(WatchSkillError):
     default_code = "policy.denied"
 
 
-class LoopError(WatchSkillError):
-    """Capture / critique / iterate loop failure."""
-
-    default_code = "loop.failed"
-
-
 class ConfigError(WatchSkillError):
     """Invalid or missing configuration."""
 

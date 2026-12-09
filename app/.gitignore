@@ -1,6 +1,0 @@
-node_modules/
-# Next.js build output. Both are directory junctions to task-scoped storage
-# off the repository drive; neither belongs in the tree.
-.next/
-out/
-*.tsbuildinfo

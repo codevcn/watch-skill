@@ -23,6 +23,7 @@ from watch_skill.jobs.types import (
     JobEvent,
     JobStage,
     JobState,
+    parse_job_stage,
 )
 
 DEFAULT_LEASE_SECONDS = 60.0
@@ -48,7 +49,7 @@ def _row_to_job(row: sqlite3.Row) -> Job:
         job_id=row["job_id"],
         kind=row["kind"],
         state=JobState(row["state"]),
-        stage=JobStage(row["stage"]),
+        stage=parse_job_stage(row["stage"]),
         progress=row["progress"],
         payload=json.loads(row["payload_json"] or "{}"),
         idempotency_key=row["idempotency_key"],

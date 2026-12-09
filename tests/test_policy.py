@@ -163,15 +163,18 @@ def test_offline_blocks_cloud_stt_even_when_opted_in(
     assert attempts_are_empty(no_network)
 
 
-def test_offline_blocks_webhooks(
-    monkeypatch: pytest.MonkeyPatch, no_network: list[str]
+def test_external_video_backend_benchmark_upload_is_disabled(
+    no_network: list[str],
 ) -> None:
-    from watch_skill.loop.webhook import deliver_event
+    """Third-party video benchmark upload cannot bypass the engine's privacy boundary."""
+    from watch_skill.bench.video_backends.adapters.adversal_mcp import AdversalMcpAdapter
+    from watch_skill.errors import WatchSkillError
 
-    monkeypatch.setenv("WATCHSKILL_OFFLINE", "1")
-    reset_settings()
-    with pytest.raises(PolicyError):
-        deliver_event({"a": 1}, "https://hooks.example.com/x")
+    adapter = AdversalMcpAdapter()
+    with pytest.raises(WatchSkillError) as raised:
+        adapter.call("process_video", {"video_path": "demo.mp4"})
+    assert raised.value.code == "policy.external_benchmark_disabled"
+    assert raised.value.fix
     assert attempts_are_empty(no_network)
 
 

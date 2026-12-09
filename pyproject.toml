@@ -62,28 +62,18 @@ whisper = ["faster-whisper>=1.2,<2"]
 index = ["fastembed>=0.8,<0.9", "numpy>=2.4,<3"]
 mcp = ["fastmcp>=3.4,<4"]
 api = ["fastapi>=0.139,<1", "uvicorn>=0.50,<1"]
-loop = ["playwright>=1.61,<2"]
 diarize = ["pyannote.audio>=4.0,<5"]
-# Ed25519 signing for verification attestations. Optional because a
-# bundle is hash-bound and tamper-evident without it; signing is what
-# adds "and this is who wrote it". The name was already in three error
-# messages and in `verify/evidence.py`'s docstring before it was a
-# group anybody could install.
-attest = ["cryptography>=42,<50"]
 # framework adapters (each thin; see src/watch_skill/integrations/)
 langchain = ["langchain-core>=0.3,<2"]
 openai-agents = ["openai-agents>=0.1,<1"]
 crewai = ["crewai>=0.80"]
 llamaindex = ["llama-index-core>=0.12,<0.16"]
 autogen = ["autogen-core>=0.4,<0.8"]
-# What you need to watch a video and ask about it: frames, retrieval, MCP.
-# OCR and Whisper are left out on purpose — captions cover transcription for
-# most sources, and both add ~170 MB. `doctor` reports what is missing and
-# prints the one command that adds it.
-# CLI extra: perception, OCR, semantic search, and MCP server (for Windows distribution & agent execution)
-cli = ["watch-skill[perceive,ocr,index,mcp]"]
-standard = ["watch-skill[perceive,index,mcp]"]
-all = ["watch-skill[perceive,ocr,whisper,index,mcp,api,loop,attest]"]
+# Standard installs the full video engine core (frames, OCR, retrieval, MCP).
+# CLI aliases standard; all adds local Whisper transcription and the REST API.
+standard = ["watch-skill[perceive,ocr,index,mcp]"]
+cli = ["watch-skill[standard]"]
+all = ["watch-skill[standard,whisper,api]"]
 
 [project.scripts]
 watch-skill = "watch_skill.surfaces.cli.main:app"
@@ -105,11 +95,6 @@ dev = ["pytest>=9.1,<10", "pytest-timeout>=2.4,<3", "ruff>=0.15,<0.17"]
 [tool.hatch.build.targets.wheel]
 packages = ["src/watch_skill"]
 
-# The workspace ships as the single self-contained document the MCP Apps
-# resource carries. `next build` also emits a directory export, which the
-# build gate checks and which a plain web host could serve, but nothing in the
-# product serves it — including it would duplicate the same compilation twice
-# for no reader.
 [tool.hatch.build.targets.sdist]
 include = [
     "/src",
@@ -119,13 +104,6 @@ include = [
     "/skills",
     "/commands",
     "/templates",
-    "/app/src",
-    "/app/scripts",
-    "/app/package.json",
-    "/app/package-lock.json",
-    "/app/tsconfig.json",
-    "/app/next.config.mjs",
-    "/app/next-env.d.ts",
     "README.md",
     "CHANGELOG.md",
     "CONTRIBUTING.md",
@@ -134,27 +112,8 @@ include = [
     "pyproject.toml",
     "llms.txt",
 ]
-# Belt and braces. `app/node_modules` is a directory junction to task-scoped
-# storage on another drive, and hatchling follows it: without this the sdist
-# came out at 81 MB across 4238 files, 3728 of them somebody else's
-# JavaScript. The include list above already excludes it; this makes a future
-# addition of "/app" not silently undo that.
 exclude = [
-    "**/node_modules",
-    "**/.next",
-    "**/out",
     "**/__pycache__",
-    "**/*.tsbuildinfo",
-    # DeepWatch is a different product with its own release, and
-    # `workspace/upstream/deepseek-harness/` inside it is a script-managed
-    # checkout of somebody else's source that git does not track. Both were
-    # reaching the sdist -- 332 files, most of them a vendored third party --
-    # because hatchling walks the filesystem and nothing here said not to.
-    "/workspace",
-    "**/upstream",
-    # Only stray READMEs survived the include list, which is not a decision
-    # anybody made. A directory in a source distribution should be there
-    # because somebody chose it.
     "/benchmarks",
 ]
 

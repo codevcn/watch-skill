@@ -18,12 +18,9 @@ import pytest
 SRC = Path(__file__).resolve().parents[1] / "src" / "watch_skill"
 ERROR_NAMES = {
     "WatchSkillError", "DependencyError", "AcquisitionError", "PerceptionError",
-    "TranscriptionError", "IndexError_", "VisionError", "LoopError", "ConfigError",
-    "UpdateError",
-    # v2 error surfaces. Listed here so the "every error says what to do"
-    # invariant covers them too — an unlisted class is an unaudited one.
-    "StaleContentError", "PolicyError", "IdentityError", "ContractError",
-    "VerifierError", "AttestationError",
+    "TranscriptionError", "IndexError_", "VisionError", "ConfigError",
+    "UpdateError", "StaleContentError", "PolicyError", "IdentityError",
+    "JobError",
 }
 
 
@@ -57,7 +54,7 @@ def _actionable(fix: str) -> bool:
     """A fix is executable advice when it names a command, a setting, or a
     concrete artifact — anything an agent can act on without guessing."""
     markers = ("`", "WATCHSKILL_", "watch-skill", "watch_", "ollama",
-               "playwright", "winget", "pip install", "uv sync", "re-run",
+               "winget", "pip install", "uv sync", "re-run",
                "re-acquire", "re-download", "--", "http", "check the",
                "pass ", "set ", "use ")
     return any(marker in fix for marker in markers)
