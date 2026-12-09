@@ -184,7 +184,13 @@ def _try_model_verify(
         return None
 
 
-def _honest_floor_text(question: str, evidence: list[Evidence], lang: str = "en") -> str:
+def _honest_floor_text(
+    question: str,
+    evidence: list[Evidence],
+    lang: str = "en",
+    *,
+    coverage: dict | None = None,
+) -> str:
     msg = messages(lang)
     # English keeps the exact repr()-quoted wording the trust-contract tests
     # assert; other languages supply their own punctuation in the template.
@@ -197,6 +203,13 @@ def _honest_floor_text(question: str, evidence: list[Evidence], lang: str = "en"
         lines.append(_evidence_lines(evidence[:5], lang))
     else:
         lines.append(msg["floor_nothing"])
+    if coverage and str(coverage.get("status", "")) in {"sparse", "partial", "failed"}:
+        status = str(coverage.get("status"))
+        warnings = [str(w) for w in (coverage.get("warnings") or []) if w]
+        detail = f" ({'; '.join(warnings[:2])})" if warnings else ""
+        lines.append(
+            f"Coverage note: indexed visual coverage is {status}{detail}; missing frames or sparse sampling may hide on-screen details."
+        )
     lines.append(msg["floor_hint"])
     return "\n".join(lines)
 
@@ -371,7 +384,16 @@ def answer_question(
     # --- compose -------------------------------------------------------------
     honest_floor = confidence < floor or not evidence or model_rejected
     if honest_floor:
-        text = _honest_floor_text(question, evidence, lang)
+        raw_cov = video.get("coverage_json")
+        cov_data = None
+        if isinstance(raw_cov, str) and raw_cov.strip():
+            try:
+                cov_data = json.loads(raw_cov)
+            except json.JSONDecodeError:
+                cov_data = None
+        elif isinstance(raw_cov, dict):
+            cov_data = raw_cov
+        text = _honest_floor_text(question, evidence, lang, coverage=cov_data)
     else:
         text = _answer_text(question, evidence, model_answer, lang)
 

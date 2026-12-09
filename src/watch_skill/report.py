@@ -103,6 +103,19 @@ def render_report(result: WatchResult) -> str:
             "Re-run focused (`--start/--end`) on the section that matters.",
         ]
 
+    cov = result.perception.coverage if result.perception is not None else None
+    if cov:
+        cov_status = str(cov.get("status", "ok"))
+        warnings = [str(w) for w in (cov.get("warnings") or []) if w]
+        if warnings:
+            lines += ["", f"> **Coverage ({cov_status}):** " + "; ".join(warnings)]
+        elif cov_status in {"partial", "failed"}:
+            lines += [
+                "",
+                f"> **Coverage ({cov_status}):** perception had missing frames or OCR errors; "
+                "inspect with `get_video_info` or re-run focused.",
+            ]
+
     lines += _transcript_lines(result)
     lines += ["", "---", f"_Work dir: `{result.work_dir}` — frames live here._"]
     return "\n".join(lines)

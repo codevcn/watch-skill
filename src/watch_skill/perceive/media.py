@@ -7,9 +7,8 @@ from pathlib import Path
 
 from watch_skill.errors import PerceptionError
 from watch_skill.health.binaries import require_binary
+from watch_skill.perceive.hybrid import MAX_READ_DIMENSION  # noqa: F401
 from watch_skill.perceive.types import VideoMetadata
-
-MAX_READ_DIMENSION = 1998  # Claude Read tool image-height limit (reference-proven)
 
 
 def probe(video_path: Path) -> VideoMetadata:
@@ -54,14 +53,27 @@ def probe(video_path: Path) -> VideoMetadata:
         codec=video_stream.get("codec_name"),
         has_audio=audio_stream is not None,
         size_bytes=int(fmt.get("size") or 0),
+        start_time_seconds=_parse_start_time(fmt, video_stream),
     )
+
+
+def _parse_start_time(fmt: dict, video_stream: dict) -> float:
+    for raw in (video_stream.get("start_time"), fmt.get("start_time")):
+        if raw in (None, "", "N/A"):
+            continue
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if val == val and abs(val) != float("inf"):
+            return val
+    return 0.0
 
 
 def _scale_filter(width: int) -> str:
-    return (
-        f"scale=w='min({width},iw)':h='min({MAX_READ_DIMENSION},ih)':"
-        "force_original_aspect_ratio=decrease:force_divisible_by=2"
-    )
+    from watch_skill.perceive.hybrid import scale_filter
+
+    return scale_filter(width)
 
 
 def extract_frame_at(
@@ -83,11 +95,18 @@ def extract_frame_at(
         "-q:v", "4",
         str(dest),
     ]
-    result = subprocess.run(
-        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-        stdin=subprocess.DEVNULL,
-    )
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            stdin=subprocess.DEVNULL, timeout=60.0,
+        )
+    except subprocess.TimeoutExpired:
+        dest.unlink(missing_ok=True)
+        return None
     if result.returncode != 0 or not dest.is_file() or dest.stat().st_size == 0:
         dest.unlink(missing_ok=True)
         return None
     return dest
+
+
+from watch_skill.perceive.hybrid import ExtractedFrame, extract_frames_at  # noqa: E402, F401

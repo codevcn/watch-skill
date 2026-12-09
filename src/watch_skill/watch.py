@@ -136,6 +136,7 @@ def watch(
     # every ingestion path the same behaviour: the CLI, MCP, REST, the job
     # queue and the batch runner all arrive through this function. An explicit
     # `cue_timestamps` is the caller naming the moments that matter, and wins.
+    explicit_cues = cue_timestamps is not None
     if cue_timestamps is None and acq.video_path is not None:
         cue_timestamps = discover_cues(acq.video_path, metadata.duration_seconds)
 
@@ -151,6 +152,7 @@ def watch(
             max_frames=max_frames,
             frame_width=frame_width,
             cue_timestamps=cue_timestamps,
+            strict_cues=explicit_cues,
             run_ocr=run_ocr,
             ocr_lang=acq.info.get("language"),  # auto: Arabic video -> Arabic OCR
             metadata=metadata,

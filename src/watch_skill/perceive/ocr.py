@@ -111,6 +111,8 @@ def _build_engine(lang: str):
     params: dict[str, object] = {
         "Global.model_root_dir": str(models_dir),
         "Global.log_level": "warning",  # keep MCP stdio clean
+        "Det.limit_type": "min",
+        "Det.limit_side_len": 576,
     }
     if lang != "default":
         params.update(_script_params(lang))

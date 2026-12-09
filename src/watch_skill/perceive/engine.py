@@ -1,22 +1,37 @@
 """The perception engine: scene-aware, budgeted, deduped frame selection.
 
-Strategy (what the reference does NOT do): detect scenes with PySceneDetect,
-spend the frame budget on scene boundaries + midpoints, top up with uniform
-fill only when scenes under-produce, then drop perceptual-hash near-duplicates
-so every kept frame is distinct visual content.
+Uses adaptive hybrid extraction (clustered single-pass decode + bounded sparse
+seeks), decoded-PTS frame alignment, temporal-windowed + tile-aware dedup so
+returning scenes and small on-screen text edits survive, and pixel-reused OCR
+with explicit partial/failed coverage tracking.
 """
 from __future__ import annotations
 
+import hashlib
+import math
+import shutil
 import sys
 from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image
 
 from watch_skill.config import get_settings
 from watch_skill.errors import PerceptionError
 from watch_skill.perceive import budget as budget_mod
 from watch_skill.perceive import media, ocr, scenes
-from watch_skill.perceive.types import Frame, PerceptionResult, VideoMetadata
+from watch_skill.perceive.types import Frame, OcrBlock, PerceptionResult, VideoMetadata
 
-_MIN_GAP_SECONDS = 0.5  # do not sample two candidates closer than this
+_MIN_GAP_SECONDS = 0.5  # minimum gap between automatic samples
+_LONG_VIDEO_WARN_SECONDS = 600.0  # matches report.LONG_VIDEO_WARN_SECONDS (10 min)
+_DEDUP_TEMPORAL_WINDOW_SECONDS = 10.0
+_LONG_SCENE_MID_THRESHOLD_SECONDS = 2.5
+_TILE_ROWS = 5
+_TILE_COLS = 8
+_TILE_MEAN_DIFF_THRESHOLD = 4.0
+_TILE_PIXEL_DELTA_THRESHOLD = 18
+_TILE_CHANGED_FRAC_THRESHOLD = 0.015
 
 
 def _scene_candidates(
@@ -31,9 +46,52 @@ def _scene_candidates(
         clamped_end = min(end, hi)
         out.append((round(clamped_start, 3), scene_id, "scene-start"))
         midpoint = (clamped_start + clamped_end) / 2
-        if midpoint - clamped_start >= _MIN_GAP_SECONDS:
+        if (
+            clamped_end - clamped_start >= _LONG_SCENE_MID_THRESHOLD_SECONDS
+            and midpoint - clamped_start >= _MIN_GAP_SECONDS
+        ):
             out.append((round(midpoint, 3), scene_id, "scene-mid"))
     return out
+
+
+def _select_scene_candidates(
+    scene_spans: list[tuple[float, float]],
+    lo: float,
+    hi: float,
+    limit: int,
+    min_gap: float,
+) -> list[tuple[float, int, str]]:
+    """Priority-ordered scene sampling: scene-start anchors first, then longest mids."""
+    if limit <= 0:
+        return []
+    raw = _scene_candidates(scene_spans, lo, hi)
+    starts = sorted((item for item in raw if item[2] == "scene-start"), key=lambda x: x[0])
+    mids = [item for item in raw if item[2] == "scene-mid"]
+
+    # Wait: keep dense scene coverage when budget allows all candidates, otherwise
+    # keep all (or evenly sampled) scene starts first, then mids for longest scenes.
+    if len(raw) <= limit:
+        return sorted(raw, key=lambda x: x[0])
+
+    if len(starts) >= limit:
+        return _even_sample(starts, limit)
+
+    # Order midpoints by descending scene span so long static segments get mid coverage first.
+    def span_len(scene_id: int) -> float:
+        s, e = scene_spans[scene_id]
+        return min(e, hi) - max(s, lo)
+
+    mids_ranked = sorted(mids, key=lambda item: (-span_len(item[1]), item[0]))
+    chosen = list(starts)
+    taken = [ts for ts, _, _ in chosen]
+    for ts, sid, reason in mids_ranked:
+        if len(chosen) >= limit:
+            break
+        if any(abs(ts - t) < min_gap for t in taken):
+            continue
+        chosen.append((ts, sid, reason))
+        taken.append(ts)
+    return sorted(chosen, key=lambda x: x[0])
 
 
 def _uniform_fill(
@@ -42,6 +100,8 @@ def _uniform_fill(
     lo: float,
     hi: float,
     scene_spans: list[tuple[float, float]],
+    *,
+    min_gap: float = _MIN_GAP_SECONDS,
 ) -> list[tuple[float, int, str]]:
     """Top up to ``target`` with evenly spaced timestamps that avoid existing ones."""
     needed = target - len(existing)
@@ -52,11 +112,11 @@ def _uniform_fill(
     added: list[tuple[float, int, str]] = []
     for i in range(1, needed + 1):
         ts = round(lo + i * step, 3)
-        if any(abs(ts - t) < _MIN_GAP_SECONDS for t in taken):
+        if any(abs(ts - t) < min_gap for t in taken):
             continue
         added.append((ts, _scene_for(ts, scene_spans), "uniform"))
         taken.append(ts)
-    return sorted([*existing, *added])
+    return sorted([*existing, *added], key=lambda x: x[0])
 
 
 def _scene_for(timestamp: float, scene_spans: list[tuple[float, float]]) -> int:
@@ -75,51 +135,265 @@ def _even_sample(items: list, n: int) -> list:
     return [items[round(i * (len(items) - 1) / (n - 1))] for i in range(n)]
 
 
+def _has_local_tile_change(cur_gray: np.ndarray, prev_gray: np.ndarray) -> bool:
+    """Detect small localized UI/text changes on an 8x5 tile grid despite low global phash distance."""
+    if cur_gray.shape != prev_gray.shape or cur_gray.size == 0:
+        return True
+    diff = np.abs(cur_gray - prev_gray)
+    h, w = diff.shape
+    row_step = max(1, h // _TILE_ROWS)
+    col_step = max(1, w // _TILE_COLS)
+    for r0 in range(0, h, row_step):
+        r1 = min(h, r0 + row_step)
+        for c0 in range(0, w, col_step):
+            c1 = min(w, c0 + col_step)
+            tile = diff[r0:r1, c0:c1]
+            if tile.size == 0:
+                continue
+            if float(tile.mean()) >= _TILE_MEAN_DIFF_THRESHOLD:
+                return True
+            changed = float(np.count_nonzero(tile >= _TILE_PIXEL_DELTA_THRESHOLD)) / tile.size
+            if changed >= _TILE_CHANGED_FRAC_THRESHOLD:
+                return True
+    return False
+
+
+def _dedup_candidates(
+    candidates: list[tuple[float, int, str, bool]],
+) -> list[tuple[float, int, str, bool]]:
+    """Collapse exact-same target timestamps, keeping highest-priority pinned metadata."""
+    by_ts: dict[float, tuple[float, int, str, bool]] = {}
+    for ts, sid, reason, pinned in sorted(candidates, key=lambda x: (x[0], not x[3])):
+        key = round(ts, 4)
+        existing = by_ts.get(key)
+        if existing is None or (pinned and not existing[3]):
+            by_ts[key] = (ts, sid, reason, pinned)
+    return [by_ts[k] for k in sorted(by_ts)]
+
+
+def _safe_unlink(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _extract_and_dedup(
     video_path: Path,
-    candidates: list[tuple[float, int, str]],
+    candidates: list[tuple[float, int, str, bool]],
     out_dir: Path,
     width: int,
-    pinned_reasons: frozenset[str] = frozenset({"cue"}),
-) -> tuple[list[Frame], int]:
-    """Extract JPEGs, phash them, drop near-duplicates (pinned frames survive)."""
+    *,
+    meta: VideoMetadata,
+) -> tuple[list[Frame], int, int, int]:
+    """Hybrid-extract candidates, verify decoded PTS, and apply temporal+scene+tile dedup.
+
+    Returns ``(kept_frames, deduped_count, extracted_ok_count, failed_count)``.
+    """
+    unique = _dedup_candidates(candidates)
+    if not unique:
+        return [], 0, 0, 0
+
     threshold = get_settings().phash_distance
+    extracted_list = media.extract_frames_at(
+        video_path,
+        [ts for ts, _, _, _ in unique],
+        out_dir,
+        width=width,
+        start_time_seconds=meta.start_time_seconds,
+        duration_seconds=meta.duration_seconds,
+    )
+
+    by_req = {round(item.requested_seconds, 4): item for item in extracted_list}
     kept: list[Frame] = []
-    kept_hashes: list[str] = []
+    # Each entry: (Frame, luma array) retained only inside the 10s temporal window.
+    recent_window: list[tuple[Frame, np.ndarray]] = []
     dropped = 0
-    for ts, scene_id, reason in candidates:
-        dest = out_dir / f"frame_{len(kept):04d}.jpg"
-        extracted = media.extract_frame_at(video_path, ts, dest, width=width)
-        if extracted is None:
+    extracted_ok = 0
+    failed = 0
+
+    for req_ts, scene_id, reason, is_pinned in unique:
+        res = by_req.get(round(req_ts, 4))
+        if res is None or not res.ok or res.path is None or not res.path.is_file():
+            failed += 1
             continue
-        phash = scenes.compute_phash(extracted)
-        is_pinned = reason in pinned_reasons
-        if not is_pinned and any(
-            scenes.hamming_distance(phash, h) <= threshold for h in kept_hashes
-        ):
-            extracted.unlink(missing_ok=True)
+        extracted_ok += 1
+
+        actual_ts = round(res.actual_seconds, 3)
+        phash = scenes.compute_phash(res.path)
+        with Image.open(res.path) as im:
+            gray = np.asarray(im.convert("L"), dtype=np.int16)
+
+        recent_window = [
+            pair for pair in recent_window
+            if (actual_ts - pair[0].timestamp_seconds) <= _DEDUP_TEMPORAL_WINDOW_SECONDS
+        ]
+
+        is_scene_anchor = reason == "scene-start" and not any(
+            prev.scene_id == scene_id for prev, _ in recent_window
+        )
+
+        duplicate = False
+        if not is_pinned and not is_scene_anchor:
+            for prev_frame, prev_gray in recent_window:
+                if prev_frame.scene_id != scene_id:
+                    continue
+                if scenes.hamming_distance(phash, prev_frame.phash) <= threshold:
+                    if not _has_local_tile_change(gray, prev_gray):
+                        duplicate = True
+                        break
+
+        if duplicate:
+            _safe_unlink(res.path)
             dropped += 1
             continue
-        kept.append(
-            Frame(
-                index=len(kept), timestamp_seconds=ts, path=extracted,
-                scene_id=scene_id, phash=phash, reason=reason,
-            )
+
+        final_path = out_dir / f"frame_{len(kept):04d}.jpg"
+        if res.path != final_path:
+            _safe_unlink(final_path)
+            shutil.move(str(res.path), str(final_path))
+
+        frame = Frame(
+            index=len(kept),
+            timestamp_seconds=actual_ts,
+            requested_seconds=round(req_ts, 3),
+            path=final_path,
+            scene_id=scene_id,
+            phash=phash,
+            reason=reason,
         )
-        kept_hashes.append(phash)
-    return kept, dropped
+        kept.append(frame)
+        recent_window.append((frame, gray))
+
+    return kept, dropped, extracted_ok, failed
 
 
-def _run_ocr(frames: list[Frame], lang: str | None = None) -> None:
-    """Attach OCR blocks in place; degrade loudly (not silently) if OCR is unavailable."""
+def _pixel_digest(image_path: Path) -> bytes | None:
+    try:
+        with Image.open(image_path) as im:
+            rgb = im.convert("RGB")
+            return hashlib.blake2b(rgb.tobytes(), digest_size=16).digest() + f"{rgb.size}".encode("ascii")
+    except OSError:
+        return None
+
+
+def _run_ocr(frames: list[Frame], lang: str | None = None) -> dict[str, Any]:
+    """Run OCR sequentially with lossless pixel-digest reuse and honest error counts."""
+    report: dict[str, Any] = {
+        "status": "ok",
+        "total_frames": len(frames),
+        "processed_frames": 0,
+        "reused_frames": 0,
+        "failed_frames": 0,
+        "skipped_frames": 0,
+        "errors": [],
+    }
+    if not frames:
+        return report
+
+    cache: dict[bytes, list[OcrBlock]] = {}
+    engine_broken = False
     for i, frame in enumerate(frames):
+        if engine_broken:
+            report["failed_frames"] += 1
+            continue
+        sig = _pixel_digest(frame.path)
+        if sig is not None and sig in cache:
+            frame.ocr_blocks = [
+                OcrBlock(b.text, b.confidence, b.bbox) for b in cache[sig]
+            ]
+            report["reused_frames"] += 1
+            continue
         try:
-            frame.ocr_blocks = ocr.ocr_frame(frame.path, lang=lang)
+            blocks = ocr.ocr_frame(frame.path, lang=lang)
+            frame.ocr_blocks = blocks
+            report["processed_frames"] += 1
+            if sig is not None:
+                cache[sig] = blocks
         except PerceptionError as exc:
-            print(f"[watch-skill] OCR unavailable — skipping ({exc.code})", file=sys.stderr)
-            return
-        except Exception as exc:  # one bad frame must not kill the pass
+            print(f"[watch-skill] OCR unavailable ({exc.code})", file=sys.stderr)
+            report["failed_frames"] += 1
+            if len(report["errors"]) < 3:
+                report["errors"].append(f"frame {i}: {exc.code}")
+            engine_broken = True
+        except Exception as exc:  # noqa: BLE001 — one bad frame must not kill the pass
             print(f"[watch-skill] OCR failed on frame {i}: {exc}", file=sys.stderr)
+            report["failed_frames"] += 1
+            if len(report["errors"]) < 3:
+                report["errors"].append(f"frame {i}: {exc}")
+
+    if report["failed_frames"] >= len(frames):
+        report["status"] = "failed"
+    elif report["failed_frames"] > 0:
+        report["status"] = "partial"
+    return report
+
+
+def _build_coverage(
+    *,
+    lo: float,
+    hi: float,
+    meta: VideoMetadata,
+    frames: list[Frame],
+    candidate_count: int,
+    extracted_ok: int,
+    dropped: int,
+    failed_extract: int,
+    cap: int,
+    engine: str,
+    focused: bool,
+    ocr_report: dict[str, Any],
+) -> dict[str, Any]:
+    win_span = max(0.0, hi - lo)
+    timestamps = [f.timestamp_seconds for f in frames]
+    if len(timestamps) >= 2:
+        max_gap = max(timestamps[i + 1] - timestamps[i] for i in range(len(timestamps) - 1))
+    else:
+        max_gap = win_span
+    effective_fps = round(len(frames) / win_span, 4) if win_span > 0 else 0.0
+
+    warnings: list[str] = []
+    if failed_extract > 0:
+        warnings.append(f"{failed_extract} candidate frame(s) failed extraction")
+    if ocr_report["status"] in {"partial", "failed"}:
+        warnings.append(f"OCR {ocr_report['status']}: {ocr_report['failed_frames']} frame(s) failed")
+
+    is_sparse = (
+        not focused
+        and meta.duration_seconds > _LONG_VIDEO_WARN_SECONDS
+        and (len(frames) == 0 or max_gap > 15.0 or effective_fps < 0.08)
+    )
+    if is_sparse:
+        warnings.append(
+            f"sparse sampling (max gap {max_gap:.1f}s across {meta.duration_seconds:.0f}s)"
+        )
+
+    if len(frames) == 0:
+        status = "failed" if failed_extract > 0 else "sparse"
+    elif failed_extract > 0 or ocr_report["status"] in {"partial", "failed"}:
+        status = "partial"
+    elif is_sparse:
+        status = "sparse"
+    else:
+        status = "ok"
+
+    return {
+        "status": status,
+        "window_start_seconds": round(lo, 3),
+        "window_end_seconds": round(hi, 3),
+        "duration_seconds": round(meta.duration_seconds, 3),
+        "candidate_count": candidate_count,
+        "extracted_count": extracted_ok,
+        "kept_count": len(frames),
+        "deduped_count": dropped,
+        "failed_count": failed_extract,
+        "effective_fps": effective_fps,
+        "max_gap_seconds": round(max_gap, 3),
+        "sampling_mode": engine,
+        "exhaustive": bool(focused and win_span > 0 and candidate_count < cap and failed_extract == 0),
+        "ocr": ocr_report,
+        "warnings": warnings,
+    }
 
 
 def perceive(
@@ -134,12 +408,17 @@ def perceive(
     run_ocr: bool | None = None,
     ocr_lang: str | None = None,
     metadata: VideoMetadata | None = None,
+    *,
+    strict_cues: bool = False,
+    explicit_timestamps: list[float] | None = None,
 ) -> PerceptionResult:
     """Run the full perception pass over ``video_path``.
 
     Focused mode engages when ``start_seconds``/``end_seconds`` are given.
-    ``cue_timestamps`` are pinned frames (transcript cues) reserved against
-    the cap and never deduped away.
+    Caller-supplied explicit timestamps (``explicit_timestamps`` or ``cue_timestamps``
+    with ``strict_cues=True``) are never silently dropped: exceeding ``max_frames``
+    raises ``perceive.budget_exceeded``, and kept explicit frames bypass ``max_fps``
+    and inter-frame dedup.
     """
     settings = get_settings()
     width = frame_width if frame_width is not None else settings.frame_width
@@ -157,46 +436,109 @@ def perceive(
             fix="end must be greater than start and within the video duration",
         )
 
-    pick = budget_mod.focused_budget if focused else budget_mod.full_budget
-    _, target = pick(hi - lo, max_frames=cap)
+    strict_raw = explicit_timestamps if explicit_timestamps is not None else (cue_timestamps if strict_cues else None)
+    sidecar_raw = cue_timestamps if (explicit_timestamps is not None or not strict_cues) else None
 
-    cues = sorted({round(t, 3) for t in (cue_timestamps or []) if lo <= t <= hi})
-    cues = _even_sample(cues, cap)
+    strict_list = sorted({
+        round(float(t), 3)
+        for t in (strict_raw or [])
+        if math.isfinite(float(t)) and lo <= float(t) <= hi
+    })
+    if len(strict_list) > cap:
+        raise PerceptionError(
+            f"requested {len(strict_list)} explicit timestamps, exceeding max_frames={cap}",
+            code="perceive.budget_exceeded",
+            fix=f"raise budget/max_frames to at least {len(strict_list)} or narrow --start/--end",
+        )
+
+    pick = budget_mod.focused_budget if focused else budget_mod.full_budget
+    _, auto_target = pick(hi - lo, max_frames=cap)
+    target = max(auto_target, len(strict_list))
+
+    # Optional sidecar cues share remaining headroom after strict explicit timestamps.
+    sidecar_headroom = max(0, cap - len(strict_list))
+    sidecar_cues = sorted({
+        round(float(t), 3)
+        for t in (sidecar_raw or [])
+        if math.isfinite(float(t)) and lo <= float(t) <= hi and round(float(t), 3) not in strict_list
+    })
+    sidecar_cues = _even_sample(sidecar_cues, sidecar_headroom)
+    pinned_cues = [*strict_list, *sidecar_cues]
 
     scene_spans = detect_or_empty(
         video_path,
         start_seconds if focused else None,
         end_seconds if focused else None,
     )
-    candidates = _scene_candidates(scene_spans, lo, hi)
+    min_gap = max(_MIN_GAP_SECONDS, 1.0 / max(0.2, float(settings.max_fps)))
+    detail_target = max(0, target - len(pinned_cues))
+    candidates = _select_scene_candidates(scene_spans, lo, hi, detail_target, min_gap)
     engine = "scene" if len(scene_spans) >= 2 else "uniform"
-    detail_target = max(0, target - len(cues))
-    if len(candidates) > detail_target:
-        candidates = _even_sample(sorted(candidates), detail_target)
-    else:
-        candidates = _uniform_fill(candidates, detail_target, lo, hi, scene_spans)
-        if candidates and any(r == "uniform" for _, _, r in candidates) and engine == "scene":
-            engine = "mixed"
+    candidates = _uniform_fill(candidates, detail_target, lo, hi, scene_spans, min_gap=min_gap)
+    if candidates and any(r == "uniform" for _, _, r in candidates) and engine == "scene":
+        engine = "mixed"
 
-    merged = sorted(
-        [*candidates, *[(t, _scene_for(t, scene_spans), "cue") for t in cues]]
-    )
+    tagged: list[tuple[float, int, str, bool]] = [
+        (ts, sid, reason, False) for ts, sid, reason in candidates
+    ]
+    for ts in strict_list:
+        tagged.append((ts, _scene_for(ts, scene_spans), "cue", True))
+    for ts in sidecar_cues:
+        tagged.append((ts, _scene_for(ts, scene_spans), "cue", True))
+
+    # Drop automatic samples landing almost directly on a pinned frame so we don't extract duplicates.
+    pinned_ts = {ts for ts, _, _, pinned in tagged if pinned}
+    filtered: list[tuple[float, int, str, bool]] = [
+        item for item in tagged
+        if item[3] or not any(abs(item[0] - p) < 0.15 for p in pinned_ts)
+    ]
+
     out_dir.mkdir(parents=True, exist_ok=True)
-    frames, dropped = _extract_and_dedup(video_path, merged, out_dir, width)
+    frames, dropped, extracted_ok, failed_extract = _extract_and_dedup(
+        video_path, filtered, out_dir, width, meta=meta
+    )
+
     if do_ocr and frames:
-        _run_ocr(frames, lang=ocr_lang)
+        ocr_report = _run_ocr(frames, lang=ocr_lang)
+    else:
+        ocr_report = {
+            "status": "disabled" if not do_ocr else "ok",
+            "total_frames": len(frames),
+            "processed_frames": 0,
+            "reused_frames": 0,
+            "failed_frames": 0,
+            "skipped_frames": len(frames) if not do_ocr else 0,
+            "errors": [],
+        }
+
+    coverage = _build_coverage(
+        lo=lo,
+        hi=hi,
+        meta=meta,
+        frames=frames,
+        candidate_count=len(_dedup_candidates(filtered)),
+        extracted_ok=extracted_ok,
+        dropped=dropped,
+        failed_extract=failed_extract,
+        cap=cap,
+        engine=engine,
+        focused=focused,
+        ocr_report=ocr_report,
+    )
 
     return PerceptionResult(
         source=source_label or str(video_path),
         metadata=meta,
         frames=frames,
         scene_count=len(scene_spans),
-        candidate_count=len(merged),
+        candidate_count=len(_dedup_candidates(filtered)),
         deduped_count=dropped,
         engine=engine,
         focused=focused,
         start_seconds=start_seconds,
         end_seconds=end_seconds,
+        coverage=coverage,
+        ocr_report=ocr_report,
     )
 
 

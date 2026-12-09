@@ -25,6 +25,7 @@ class Frame:
     scene_id: int
     phash: str
     reason: str  # scene-start | scene-mid | uniform | cue
+    requested_seconds: float | None = None
     ocr_blocks: list[OcrBlock] = field(default_factory=list)
 
     @property
@@ -44,6 +45,7 @@ class VideoMetadata:
     codec: str | None
     has_audio: bool
     size_bytes: int = 0
+    start_time_seconds: float = 0.0
 
 
 @dataclass
@@ -60,6 +62,8 @@ class PerceptionResult:
     focused: bool = False
     start_seconds: float | None = None
     end_seconds: float | None = None
+    coverage: dict[str, Any] | None = None
+    ocr_report: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-safe serialization (paths as strings)."""
@@ -73,10 +77,13 @@ class PerceptionResult:
             "focused": self.focused,
             "start_seconds": self.start_seconds,
             "end_seconds": self.end_seconds,
+            "coverage": self.coverage,
+            "ocr_report": self.ocr_report,
             "frames": [
                 {
                     "index": f.index,
                     "timestamp_seconds": f.timestamp_seconds,
+                    "requested_seconds": f.requested_seconds,
                     "path": str(f.path),
                     "scene_id": f.scene_id,
                     "phash": f.phash,
