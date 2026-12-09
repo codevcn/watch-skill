@@ -1,6 +1,6 @@
 ---
 name: configuring-vision
-version: "1.5.14"
+version: "2.0.0"
 description: The user wants to connect an LLM or vision provider, already has an API key, asks "can I use OpenAI/Anthropic/Gemini/OpenRouter", wants local Ollama, or needs different cheap and strong models. Use this to configure provider-neutral visual understanding without tying Watch Skill to one agent or model vendor.
 license: MIT
 user-invocable: true
@@ -36,7 +36,7 @@ watch-skill setup-vision --provider openai --api-key <KEY> --model <vision-model
 ```
 
 Or use a cheaper model for scene descriptions and a stronger model for uncertain
-answers and loop critiques:
+answers and visual verification:
 
 ```bash
 watch-skill setup-vision --provider openrouter --api-key <KEY> \

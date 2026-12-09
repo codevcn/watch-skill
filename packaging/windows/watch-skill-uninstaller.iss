@@ -1,6 +1,6 @@
 ; Inno Setup script for Standalone Watch Skill Uninstaller
 #ifndef MyAppVersion
-#define MyAppVersion "1.5.14"
+#define MyAppVersion "2.0.0"
 #endif
 
 [Setup]
@@ -53,10 +53,16 @@ begin
 
   GeminiSkillBase := ExpandConstant('{%USERPROFILE}\.gemini\config\skills');
   ClaudeSkillBase := ExpandConstant('{%USERPROFILE}\.claude\skills');
+  RemoveManagedSkill(AddBackslash(GeminiSkillBase) + 'watch');
   RemoveManagedSkill(AddBackslash(GeminiSkillBase) + 'watch-video-extra');
   RemoveManagedSkill(AddBackslash(GeminiSkillBase) + 'watch-video-cli');
+  RemoveManagedSkill(AddBackslash(GeminiSkillBase) + 'watching-videos');
+  RemoveManagedSkill(AddBackslash(GeminiSkillBase) + 'the-loop');
+  RemoveManagedSkill(AddBackslash(ClaudeSkillBase) + 'watch');
   RemoveManagedSkill(AddBackslash(ClaudeSkillBase) + 'watch-video-extra');
   RemoveManagedSkill(AddBackslash(ClaudeSkillBase) + 'watch-video-cli');
+  RemoveManagedSkill(AddBackslash(ClaudeSkillBase) + 'watching-videos');
+  RemoveManagedSkill(AddBackslash(ClaudeSkillBase) + 'the-loop');
 
   // Thoroughly remove PyInstaller onedir _internal runtime before deleting AppDir
   InternalDir := AddBackslash(AppDir) + '_internal';

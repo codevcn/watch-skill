@@ -499,6 +499,6 @@ Every aggregate above is computed from [`raw/benchmark.json`](raw/benchmark.json
 ```bash
 uv run --no-sync python benchmarks/video_backends/make_fixtures.py
 watch-skill bench video-backend adversal \
-  --adversal-cli /path/to/adversal-cli \
+  --from-raw benchmarks/video_backends/adversal/raw/benchmark.json \
   --write benchmarks/video_backends/adversal/RESULTS.md
 ```

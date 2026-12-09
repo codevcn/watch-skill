@@ -197,14 +197,14 @@ jobs:
           echo "wheel reports:      $reported"
           test "$reported" = "$declared"
 
-      - name: The candidate carries the Bridge surface and a doctor
+      - name: The candidate carries core video commands and a doctor
         shell: bash
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
           wheel=$(find "${{ runner.temp }}/candidate" -maxdepth 1 -name '*.whl' -print -quit)
-          uvx --from "$wheel" watch-skill bridge --help > bridge-help.txt
-          grep -qi "bridge" bridge-help.txt
+          uvx --from "$wheel" watch-skill info --help > info-help.txt
+          grep -qi "info" info-help.txt
           uvx --from "$wheel" watch-skill --help > help.txt
           grep -qi "doctor" help.txt
 

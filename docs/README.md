@@ -14,10 +14,9 @@ then connect your client through the [agent matrix](agents/README.md).
 | Configure storage, models, or privacy | [Configuration](configuration.md) |
 | Fix an installation or runtime issue | [Troubleshooting](troubleshooting.md) |
 | Understand cost and routing | [Cost policy](cost.md) |
-| Decide whether an agent run actually succeeded | [Verification](verification.md) |
+| Understand evidence & honesty guarantees | [Evidence & honesty](verification.md) |
 | Compare against other options | [Comparison](comparison.md) |
 | Move over from claude-video | [Migration guide](migrate-from-claude-video.md) |
-| Build capture–critique–verify workflows | [THE LOOP](guides/the-loop.md) |
 | Apply Watch Skill to a job | [Use-case packs](packs/README.md) |
 | Extend or review the engine | [Architecture](architecture.md) and [decisions](DECISIONS.md) |
 | Find contribution opportunities | [Roadmap](ROADMAP.md) and [contributing guide](../CONTRIBUTING.md) |
@@ -28,13 +27,6 @@ then connect your client through the [agent matrix](agents/README.md).
   windows, and follow-up questions.
 - [Arabic in, Arabic out](guides/arabic-in-arabic-out.md) — script-aware OCR and
   cross-language retrieval.
-- [Live browser](guides/live-browser.md) — pixels and structured page evidence at once,
-  navigation policy, redaction, and what a page is never allowed to say.
-- [The MCP App](guides/mcp-app.md) — the live workspace: what it shows, how to open it,
-  the transport it negotiates, and what it will never render.
-- [The Observer Loop](guides/observer-loop.md) — declare success first, correct under
-  explicit approval, and let a separate process decide whether it worked.
-- [THE LOOP](guides/the-loop.md) — capture, criteria, iteration, and proof artifacts.
 - [Lessons and savings](guides/lessons-and-savings.md) — corrections, evaluation, caching,
   and token accounting.
 - [How self-improvement works](guides/how-it-improves-itself.md) — the complete local
@@ -44,13 +36,10 @@ then connect your client through the [agent matrix](agents/README.md).
 
 Packs combine existing tools into repeatable workflows. They do not add a second API.
 
-- [Browser-agent verification](packs/browser-agent-verification.md)
-- [Agent self-verification](packs/agent-self-verification.md)
 - [QA and bug hunting](packs/qa-bug-hunting.md)
 - [Learning and research](packs/learning-research.md)
 - [Meetings and lectures](packs/meetings-lectures.md)
 - [Content creators](packs/content-creators.md)
-- [Monitoring and operations](packs/monitoring-ops.md)
 
 Runnable counterparts live in the [example catalog](../examples/README.md).
 
@@ -61,20 +50,12 @@ Runnable counterparts live in the [example catalog](../examples/README.md).
 - [Architecture](architecture.md) — boundaries, data flow, and extension points.
 - [Engineering decisions](DECISIONS.md) — the trade-offs behind those boundaries,
   with the measurements that settled them.
-
-### Browser and verification
-
-- [Browser Runtime](browser-runtime.md) — operator and observer modes, target
-  resolution, action receipts, recovery, and the false-success benchmark.
-- [Verification](verification.md) — contracts, deterministic checks, assurance
-  levels, attestations.
-- [Live watching](live.md) — sources, bounded pipelines, cursors, finalisation.
-- [Capture capabilities](capture-capabilities.md) — what a given machine can
-  actually record, and how each answer was established.
+- [Evidence & honesty](verification.md) — grounded citations, absent-evidence
+  refusal, and untrusted-content posture.
 
 ### Interfaces
 
-- [MCP tools](tools/README.md) — all 39 tools and their REST/CLI twins.
+- [MCP tools](tools/README.md) — all 23 tools and their REST/CLI twins.
 - [Configuration](configuration.md) — the source of truth for `WATCHSKILL_*`
   settings.
 

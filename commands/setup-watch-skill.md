@@ -33,9 +33,9 @@ uv tool install "watch-skill[standard]" \
 ```
 
 `standard` is frames, retrieval, and MCP. Use `watch-skill[all]` instead to
-add OCR, local Whisper, the REST surface, and the browser THE LOOP drives —
-larger, and not needed to answer questions about a video. Whichever you pick,
-`doctor` names anything missing and prints the command that adds it.
+add OCR, local Whisper, and the REST surface — larger, and not needed for
+basic visual Q&A. Whichever you pick, `doctor` names anything missing and prints
+the command that adds it.
 
 If `uv` itself is missing, install it first (`winget install astral-sh.uv` on
 Windows, or `curl -fsSL https://astral.sh/uv/install.sh | sh` on macOS/Linux),
@@ -66,7 +66,7 @@ prints exactly which files it changed and where the backups are.
 
 ## Step 4 — Configure a vision backend (recommended)
 
-Scene descriptions, visual verification, and the loop critic need a vision-capable
+Scene descriptions and visual answer verification can use a vision-capable
 model. This choice is independent of the agent: every skill, MCP client, framework
 adapter, and REST caller uses the same configured backend.
 

@@ -135,13 +135,6 @@ jobs:
         run: choco install ffmpeg -y --no-progress
       - name: Sync dependencies
         run: uv sync --all-extras
-      - name: Cache Playwright browsers
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cache/ms-playwright
-            ~\AppData\Local\ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('uv.lock') }}
       - name: Cache embedding / whisper models
         uses: actions/cache@v6
         with:
@@ -149,34 +142,8 @@ jobs:
             ~/.cache/huggingface
             ci-model-cache
           key: models-${{ runner.os }}-${{ hashFiles('uv.lock') }}
-      - name: Install Playwright browser + recording ffmpeg (Linux)
-        if: runner.os == 'Linux'
-        run: uv run playwright install --with-deps chromium ffmpeg
-      - name: Install Playwright browser + recording ffmpeg (Windows)
-        if: runner.os == 'Windows'
-        run: uv run playwright install chromium ffmpeg
-      # Generated, never committed -- they are 700 KB of rendered video and the
-      # generator is deterministic. Nineteen seconds here, and the whole
-      # `tests/bench/test_video_backend_*` group runs instead of skipping
-      # itself with "fixtures not generated". It skipped in every CI run this
-      # workflow has ever had, and the suite was green the entire time.
       - name: Generate the video-backend fixtures
         run: uv run python benchmarks/video_backends/make_fixtures.py
-
-      # `app/` carries axe-core and the ext-apps SDK, and two surface suites
-      # gate on them being installed. Nothing in this job had ever installed
-      # them, so the accessibility tests skipped on every run this workflow has
-      # had -- an accessibility suite that never executes is worse than none,
-      # because the row is there and it is reassuring.
-      - name: Node for the app fixtures
-        uses: actions/setup-node@v6
-        with:
-          node-version: '22.19.0'
-          cache: npm
-          cache-dependency-path: app/package-lock.json
-
-      - name: Install the app's test dependencies
-        run: npm ci --prefix app
 
       # `pipefail` explicitly. GitHub's `shell: bash` sets it, and relying on
       # that would mean a pipeline whose exit status is `tee`'s -- a suite that

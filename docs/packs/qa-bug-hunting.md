@@ -21,19 +21,6 @@ watch-skill extract bug-report <video_id>
 Follow-ups are free: `watch-skill ask <video_id> "what did the user
 click right before the crash?"` answers from the index with timestamps.
 
-## Verifying the fix
-
-The same recording's criteria become the regression check:
-
-```powershell
-watch-skill loop start "http://localhost:3000/repro-path" "the error toast never appears" --script '<same steps>'
-# fix, then:
-watch-skill loop iterate <loop_id>
-```
-
-On pass you get a before/after MP4 + GIF — the artifact that closes the
-ticket.
-
 ## Hand-off
 
 `watch-skill viewer <video_id>` renders one offline HTML page — frames,

@@ -33,16 +33,15 @@ config, under `skills.load`:
 }
 ```
 
-That picks up all of them: `watching-videos`, `asking-with-evidence`,
-`the-loop`, `learning-from-mistakes`, `extracting-structure`,
-`video-memory`, `sharing-results`, `configuring-vision`,
-`recovering-from-errors`, plus `/watch`.
+That picks up all eight skills: `/watch` (unified entrypoint),
+`asking-with-evidence`, `learning-from-mistakes`, `extracting-structure`,
+`video-memory`, `sharing-results`, `configuring-vision`, and
+`recovering-from-errors`.
 
 ## Smoke test (3 steps)
 
 1. Ask: *"Watch https://www.youtube.com/watch?v=aqz-KE-bpKQ — what
-   happens at 0:10?"* — the `watching-videos` skill should fire and run
-   `watch-skill watch`.
+   happens at 0:10?"* — `/watch` runs `watch-skill watch`.
 2. Check the reply cites `t=MM:SS` timestamps from the report.
 3. Follow up: *"what color is the bird?"* — the `asking-with-evidence`
    skill should run `watch-skill ask`, not re-watch.

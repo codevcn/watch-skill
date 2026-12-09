@@ -31,9 +31,7 @@ Then point the benchmark at it:
 
 ```bash
 watch-skill bench video-backend adversal \
-  --adversal-cli /tmp/adversal-venv/Scripts/adversal-cli.exe \
-  --adversal-python /tmp/adversal-venv/Scripts/python.exe \
-  --raw benchmarks/video_backends/adversal/raw/benchmark.json \
+  --from-raw benchmarks/video_backends/adversal/raw/benchmark.json \
   --write benchmarks/video_backends/adversal/RESULTS.md
 ```
 
@@ -93,14 +91,13 @@ Both were fetched with Adversal's own selector (`bv*[height<=1080]+ba/b[height<=
 so the local reference is the same rendition a URL submission would get.
 
 ```bash
+# Historical v1.x fetch example (external Adversal MCP upload disabled in v2.0 via policy.external_benchmark_disabled)
 yt-dlp -f "bv*[height<=1080]+ba/b[height<=1080]" --merge-output-format mp4 \
   -o "%(id)s.%(ext)s" https://youtu.be/DTu4yvmc0Fc
 
 watch-skill bench video-backend adversal \
-  --adversal-cli /tmp/adversal-venv/Scripts/adversal-cli.exe \
-  --real-media ./DTu4yvmc0Fc.mp4 \
-  --real-media-url https://youtu.be/DTu4yvmc0Fc \
-  --real-probes 20
+  --from-raw benchmarks/video_backends/adversal/raw/benchmark.json \
+  --write benchmarks/video_backends/adversal/RESULTS.md
 ```
 
 `--real-media` submits the local file, which is the rigorous measurement: the
@@ -126,7 +123,8 @@ So **always pass `--call-timeout`**. Without it the default is fifteen
 minutes per call and a run against real footage will appear to hang:
 
 ```bash
-watch-skill bench video-backend adversal --call-timeout 120 --real-media ./clip.mp4
+# Re-render saved JSON offline:
+watch-skill bench video-backend adversal --from-raw benchmarks/video_backends/adversal/raw/benchmark.json
 ```
 
 The benchmark scores whatever frames were written before the timeout and

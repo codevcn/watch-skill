@@ -77,5 +77,3 @@ full verdict and assurance model.
 
 - [15 — Private offline workflow](../15-private-offline-workflow/) — the
   local-only pipeline this builds on
-- [14 — Browser verification](../14-browser-verification/) — THE LOOP catching
-  a transient visual bug

@@ -16,11 +16,11 @@ results and never diverge.
               │  acquire ──► perceive ──► transcribe ──► index │
               │     │            │             │           ▲ │ │
               │  health       vision ◄─────────┴───────────┘ │ │
-              │  (doctor)     (cheap/strong tiers)           ▼ │
-              │                     ▲        answer ◄── lessons│
-              │                     │      (confidence ·       │
-              │        loop: capture → critic   escalation ·   │
-              │              → diff → runner    honest floor)  │
+              │  (doctor/     (cheap/strong tiers)           ▼ │
+              │   storage)                     answer ◄── lessons│
+              │                              (confidence ·     │
+              │                               escalation ·     │
+              │                               honest floor)    │
               └────────────────────────────────────────────────┘
 ```
 
@@ -70,9 +70,9 @@ a watch.
 
 | Surface | Entry point | Transport | Notes |
 |---|---|---|---|
-| MCP | `watch-skill serve` | stdio (default) or streamable HTTP (`--http`, port 8747, endpoint `/mcp`) | 39 tools ([reference](tools/README.md)); responses are text + real image blocks capped at `response_frame_cap`. Structured errors serialize as `{error, message, fix, details}`. |
+| MCP | `watch-skill serve` | stdio (default) or streamable HTTP (`--http`, port 8747, endpoint `/mcp`) | 23 tools ([reference](tools/README.md)); responses are text + real image blocks capped at `response_frame_cap`. Structured errors serialize as `{error, message, fix, details}`. |
 | CLI | `watch-skill <command>` | terminal | Progress to stderr, results to stdout — pipes cleanly. `--json` flags where output is machine-consumed. |
-| REST | `watch-skill api` | HTTP (port 8748) | Every MCP tool has a REST twin; OpenAPI at `/openapi.json`. Engine error codes map to HTTP statuses by prefix (`acquire.*`/`vision.*`/`transcribe.*` → 502, `perceive.*`/`loop.*` → 422, `index.*` and `*.not_found` → 404, `config.*` → 400) with the structured body preserved in `detail`. Refuses non-loopback binds without `WATCHSKILL_API_BEARER_TOKEN`. |
+| REST | `watch-skill api` | HTTP (port 8748) | Every MCP tool has a REST twin; OpenAPI at `/openapi.json`. Engine error codes map to HTTP statuses by prefix (`acquire.*`/`vision.*`/`transcribe.*` → 502, `perceive.*` → 422, `index.*` and `*.not_found` → 404, `config.*` → 400). Refuses non-loopback binds without `WATCHSKILL_API_BEARER_TOKEN`. |
 
 Errors are structured everywhere: `WatchSkillError` subclasses carry a
 stable `code`, a human `message`, and an actionable `fix` an agent can act
@@ -186,92 +186,34 @@ and every lesson exports as a replayable eval case (`watch-skill evals
 run`) so the pass rate over time measures whether the system actually
 learns.
 
-## THE LOOP (self-verification)
-
-`loop/` closes the loop for agents that produce visual output: **capture**
-(Playwright browser session with optional interaction script, screen or
-window via ffmpeg gdigrab, or adopt an existing file) → **watch** the
-recording → **critic** (strong vision tier, structured JSON verdict with
-per-issue timestamps, severities, and suggested fixes against
-natural-language pass criteria) → the *agent* applies fixes in code →
-**iterate**: re-capture the same target with the same script, re-critique,
-and phash-align frames to diff fixed/unchanged/new issues. Stop conditions:
-pass, `max_iterations`, or two iterations without score progress. On pass
-with ≥2 iterations it renders a before/after MP4+GIF proof artifact. Every
-iteration persists under `<data_dir>/loops/<loop_id>/`.
-
-The runner is a **pluggable framework** (`loop/framework.py`): a
-loop type is a registry entry deciding only how the recording for an
-iteration is produced. Built-ins: `ui` (the original), `video-gen` (run a
-generator command, adopt the video it writes), and `game` (optionally launch
-a process, record its window/canvas). `loop/monitor.py` adds the
-differently-shaped **monitor loop**: a bounded watch over a folder or live
-target that emits a structured event (`events.jsonl` + `on_event` callback —
-the v0.8 webhook seam) when a described condition appears.
-
-The critic itself degrades gracefully (`loop/critic.py`): capable models get
-the strict-JSON critique; small captioning models (a low-RAM box running
-moondream) automatically fall back to **describe-then-judge** — the model
-describes each frame, deterministic rules parsed from the criteria decide
-("never X" terms fail a frame; "(like $29.00)" exemplar shapes pass the
-recording; digit-generalized, whitespace-tolerant, negation-aware), and a
-plain PASS/FAIL text judgment covers only what no rule can express.
-
-## The browser subsystem
-
-One browser stack, two modes. *Observer* watches a session somebody else drives
-and verifies the outcome; *operator* drives the session and verifies its own
-actions. They share the page, the navigation policy, the resource lease, the
-per-session profile, the navigation epochs and the evidence log.
-
-The split matters because the alternative is two stacks with two lease
-accountings and two sets of evidence that can disagree about what happened.
-Admission for either mode goes through the same resource governor, which
-refuses a browser the machine cannot afford and reports the shortfall rather
-than letting the OS resolve it.
-
-`live/` owns the session and the evidence; `operate/` adds action dispatch and
-verification on top of it; `observer/` and `verify/` decide whether a run met a
-postcondition. A model may choose which action to take and may read the
-resulting evidence, but the verdict comes from deterministic oracles. See
-[Browser Runtime](browser-runtime.md).
-
 ## Module map
 
 | Module | Job | Key entry points |
 |--------|-----|------------------|
 | `acquire/` | any source → local file; self-healing fallback chain; LRU cache | `acquire()`, `fetch_captions_only()` |
-| `perceive/` | scenes → budgeted frame selection → phash dedup → OCR: backend registry (rapidocr default, tesseract for its reading gap, surya opt-in) + per-region multi-script router | `perceive()`, `ocr_frame()`, `ocr_frame_multiscript()` |
-| `transcribe/` | captions (original language first) → local whisper → opt-in cloud; diarization contract | `get_transcript()` |
-| `index/` | schema-versioned SQLite (v7); FTS5 (normalization-folded) + local embeddings (opt-in model upgrade, pinned per index); hybrid retrieval | `index_watch_result()`, `search_videos()`, `get_moment()` |
-| `library/` | notes layer: per-video distillation (entities/claims/chapters w/ provenance, incremental) → cross-video synthesis with citations, honest floor, stamped cache | `distill_notes()`, `library_synthesize()`, `library_overview()` |
-| `answer/` | self-healing asks: confidence → escalation ladder → verify (per THE COST POLICY) → honest floor; semantic answer cache; cost meter v2 (spend by source + $) | `answer_question()` → `Answer` |
-| `lessons/` | mistake reports → classified lessons → prompt injection, adaptive profiles; eval replay + classification (still-effective/prunable/regressed) + prune | `report_mistake()`, `relevant_guidance()`, `eval_report()`, `prune_lessons()` |
-| `vision/` | one `prompt+images→text` primitive across Anthropic/OpenAI/Gemini/OpenRouter/Ollama; cheap/strong tiers; pre-call cost guard (dated prices.json); local-server health: liveness cache, detached restart, structured `vision.server_down` | `get_vision(tier)`, `ensure_ollama()` |
-| `loop/` | pluggable loop framework: producers (ui/video-gen/game) → critic (JSON or describe-then-judge) → phash diff → runner → proof artifact; bounded monitor loop w/ events.jsonl + signed webhooks | `loop_start()`, `loop_iterate()`, `loop_monitor()`, `deliver_event()` |
-| `live/` | live sessions: browser/screen/window/camera/stream sources, bounded pipelines, cursor-addressed events, rolling evidence buffer, session finalisation | `start_live()`, `observe_live()`, `ask_live()`, `capability_for()` |
-| `operate/` | Browser Runtime operator mode: observation, deterministic target resolution, dispatch, effect verification, recovery, action receipts | `BrowserRuntime.act()`, `run_task()`, `observe()`, `resolve()` |
-| `observer/` | the Observer Loop: declare a postcondition, act, verify independently, request approval for a correction | `start_run()`, `advance()`, `approve_pending()` |
-| `actions/` | governed side effects: an effect is described and hashed before it runs, and a human approval is bound to that exact digest | `request_approval()`, `approve()`, `approval_state()` |
-| `verify/` | verification contracts: frozen postconditions, deterministic check types, assurance levels, evidence bundles and attestation | `decide()`, `attest()`, `draft_contract()` |
-| `triggers/` | durable conditions evaluated against a live session, with firings recorded | `create_trigger()`, `evaluate()`, `explain()` |
-| `entities/` | persistent temporal entities: attributes over time, aliases, conflicts | `get_entity()`, `attributes_at()`, `conflicts_for()` |
-| `models/` | local model registry and lifecycle; residency is process-global so loading is single-flight, and the browser governor charges admission against it | `get_registry()`, `register_builtin_models()` |
-| `bench/` | benchmarks with receipts: perception char-hit/latency/RSS over committed fixtures | `bench_perception()` |
-| `health/` | doctor --fix (deps, browser recording, memory headroom, index integrity, model files, local vision), managed binaries, agent config writer, provider-neutral vision setup | `run_doctor()`, `detect_agents()`, `configure_cloud()`, `configure_ollama()` |
-| `integrations/` | thin framework adapters (LangChain/CrewAI/Agents SDK/LlamaIndex/AutoGen) over three shared core calls | `get_watch_tools()` per module |
+| `perceive/` | hybrid FFmpeg extraction (`extract_frames_at`), decoded PTS, temporal/scene/8x5-tile dedup, single-worker `Det.limit_side_len=576` RapidOCR + pixel-digest reuse | `perceive()`, `ocr_frame()`, `ocr_frame_multiscript()` |
+| `transcribe/` | captions (original language first) → local whisper → opt-in cloud STT | `get_transcript()` |
+| `index/` | schema-versioned SQLite (`v11`: `fps`, `codec`, `coverage_json`); FTS5 + 384-dim embeddings; video info/timeline/summarize/compare | `index_watch_result()`, `search_videos()`, `get_moment()`, `get_video_info()`, `get_timeline()`, `summarize_video()`, `compare_videos()` |
+| `library/` | notes layer: per-video distillation → cross-video synthesis with citations and honest floor | `distill_notes()`, `library_synthesize()`, `library_overview()` |
+| `answer/` | self-healing asks: confidence → escalation ladder → verify → honest floor with partial/sparse caveats | `answer_question()` → `Answer` |
+| `lessons/` | mistake reports → classified lessons → adaptive profiles; eval replay & prune | `report_mistake()`, `relevant_guidance()`, `eval_report()`, `prune_lessons()` |
+| `vision/` | one `prompt+images→text` primitive across Anthropic/OpenAI/Gemini/OpenRouter/Ollama; cheap/strong tiers; cost guard | `get_vision(tier)`, `ensure_ollama()` |
+| `entities/` | persistent entities extracted across indexed videos | `get_entity()`, `attributes_at()`, `conflicts_for()` |
+| `models/` | local model registry and lifecycle | `get_registry()`, `register_builtin_models()` |
+| `bench/` | perception char-hit/latency/RSS benchmarks (`policy.external_benchmark_disabled` blocks third-party uploads) | `bench_perception()` |
+| `health/` | `doctor`, storage file lock, `<data_dir>` inventory, quota reservation, safe symlink/junction & active-job cleanup guards | `run_doctor()`, `reserve_storage()`, `clean_all()` |
+| `integrations/` | thin framework adapters (LangChain/CrewAI/Agents SDK/LlamaIndex/AutoGen) | `get_watch_tools()` per module |
 | `extract/` | deterministic structured extraction over the index: chapters, bug reports, hook analysis | `extract_chapters()`, `extract_bug_report()`, `analyze_hook()` |
-| `batch.py` | playlist/folder/list → one indexed, cross-searchable memory; per-source resilience | `watch_batch()` |
-| `viewer.py` | one self-contained offline HTML page per analysis (frames inlined, evidence cited) | `generate_viewer()` |
-| `jobs/` | durable background jobs that survive the process that started them (MCP `background=true`) | `start_job()`, `get_job()` |
-| `update_engine/` | self-update engine: installation provenance detection, release discovery, SHA-256 verification, concurrency lock, Inno Setup and Python environment strategies | `detect_installation()`, `fetch_latest_core_release()`, `run_update()` |
-| `watch.py` | the front door: acquire → perceive → transcribe with progress callbacks | `watch()` |
-| `config.py` | one typed settings object; `WATCHSKILL_*` env / `.env` / defaults | `get_settings()` |
+| `batch.py` | playlist/folder/list → one indexed memory | `watch_batch()` |
+| `viewer.py` | self-contained offline HTML report with inline frames | `generate_viewer()` |
+| `jobs/` | durable background jobs (`watch`, `v2` migration settling legacy `finalize_live` rows) | `submit()`, `get()` |
+| `update_engine/` | self-update engine: provenance, SHA-256 verification, Inno Setup & Python updates | `detect_installation()`, `run_update()` |
+| `watch.py` | the front door: acquire → perceive → transcribe with coverage tracking | `watch()` |
+| `config.py` | single typed settings object (`WATCHSKILL_*` env / `.env` / defaults) | `get_settings()` |
 
 The agent-facing layer above all of this is `skills/`
-— ten portable `SKILL.md` trigger surfaces (`watch` plus nine task skills) that
-wrap the CLI only, so they ride into any harness that reads skills; the
-engine never knows which agent is calling.
+— eight portable `SKILL.md` surfaces (`watch` plus seven focused task skills)
+that wrap MCP/CLI entry points without coupling engine logic to a host.
 
 ## How to add a vision provider (in ~20 lines)
 
@@ -280,46 +222,24 @@ engine never knows which agent is calling.
    (a dated data file — move its `as_of` with every edit).
 2. `config.py` — add the `<name>_api_key: SecretStr | None` field.
 3. `vision/client.py` — if the wire format is OpenAI-compatible, reuse
-   `_openai_request` like OpenRouter does (3 lines); otherwise write a
-   `_<name>_request` / `_<name>_extract` pair and register it in `_BUILDERS`.
-4. Add a wire-format test in `tests/test_vision.py` (mock `httpx.post`,
-   assert URL/headers/body — see `test_openrouter_wire_format`).
-
-Done — both tiers, the cost guard, the critic, and scene descriptions can
-now use it via config alone.
-
-## How to add a new Loop type
-
-A loop type is a **producer** — one function deciding how the recording for
-an iteration is made. Everything else is inherited.
-
-1. Producer: write `def _produce_<kind>(state, iter_dir) -> CaptureResult`
-   in `loop/framework.py` (see `_produce_video_gen` for a ~40-line example)
-   and register it: `register_loop_type(LoopType("<kind>", _produce_<kind>,
-   "one-line description"))`. Per-type parameters travel in `state.extra`.
-2. Starter: add a `loop_<kind>(...)` wrapper in `loop/runner.py` that builds
-   the `LoopState` (loop_type + extra) and calls `_start()` — then expose it
-   as an MCP tool/CLI command.
-3. Criteria: nothing to code — pass criteria are natural language, and the
-   describe-then-judge rules (`never X`, `(like Y)` exemplars) come free.
-4. The runner, `loop_iterate`, persistence, stop conditions, diffing, and
-   proof artifacts all work unchanged for the new type.
+   `_openai_compatible` or `_openai_request`; otherwise add the wire builder and register it.
+4. Add a wire-format test in `tests/test_vision.py`.
 
 ## Data on disk
 
 ```
 ~/.watch-skill/
 ├── bin/          managed binaries (ffmpeg fallback, yt-dlp, deno)
-├── cache/        downloads keyed by source hash (LRU, size-capped)
-├── frames/       indexed videos' kept frames (persist across sessions)
+├── cache/        downloads keyed by source hash (LRU, 4 GiB default cap)
+├── frames/       indexed videos' kept frames
 │   └── <id>/escalation/   high-res frames recovered by the answer ladder
-├── index.db      SQLite: videos, segments, scenes, ocr_blocks, embeddings,
-│                 fts, answers (semantic answer cache), notes + notes_fts
-│                 (the library layer), library_answers (synthesis cache)
+├── tmp/          temporary scratch artifacts (24h TTL cleanup)
+├── index.db      SQLite v11: videos, segments, scenes, ocr_blocks, embeddings, fts, answers, notes
+├── jobs.db       SQLite v2: durable background job queue & events
 ├── lessons.db    lessons and adaptive profiles
 ├── evals/        replayable eval cases exported from lessons
-├── loops/<id>/   every loop iteration: video, frames, critique, diff, proof
-│   └── monitor_<id>/events.jsonl   structured monitor events (webhook twin)
+├── exports/      generated offline HTML viewer exports
+├── logs/         structured runtime logs
 ├── models/ocr/   per-script OCR recognition models
 └── health.jsonl  incident log (breakages, self-heals, bootstraps)
 ```

@@ -59,8 +59,7 @@ purpose.
 A third route exists: one explicit bootstrap of a single free local model.
 
 ```bash
-watch-skill models status          # what this machine could run
-watch-skill models bootstrap-vlm   # explicit, opt-in, one model
+watch-skill models list             # what local models are configured/cached
 ```
 
 It downloads `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` (Apache-2.0) into
@@ -142,39 +141,7 @@ stripped, digits spelled out digit-by-digit, applied to both sides. A model
 writing `502` where the reference says "five zero two" is correct, and scoring
 it wrong would measure our formatting conventions rather than the model.
 
-## 3. Hardware-dependent paths — machine-tested or not at all
-
-Capture from a camera, a microphone, or a desktop session cannot be faked into
-a claim. `watch-skill capture-capabilities` reports how every answer was
-established:
-
-| `verified` | Means |
-|---|---|
-| `machine_tested` | A capture was actually performed here |
-| `probed` | Dependencies checked — binary present, device compiled in |
-| `not_tested` | Nobody checked. Never paired with `available` |
-
-## What the tiers are allowed to claim
-
-| Claim | Needs |
-|---|---|
-| "audio transport works" | Tier 1 |
-| "the pipeline handles a transcript correctly" | Tier 1 (deterministic backend) |
-| "speech is recognised" | Tier 2, with a recorded WER and the model named |
-| "screen capture works on macOS" | Tier 3 on a real macOS machine |
-| "the model understood the picture" | Tier 2 with a real VLM — **not yet run here** |
-
-A tier-1 pass never licenses a tier-2 claim. That rule is the reason the
-fixture backend announces itself in its own output.
-
-## Markers
-
-| Marker | Meaning |
-|---|---|
-| `network` | Hits the real internet; excluded from the merge gate |
-| `real_model` | Runs a real local model; opt-in via an environment variable |
-
 ## Related
 
-- [Live watching](live.md)
-- [Capture capabilities](capture-capabilities.md)
+- [Architecture](architecture.md)
+- [Evidence & honesty](verification.md)

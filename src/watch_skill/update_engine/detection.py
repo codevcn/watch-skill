@@ -29,10 +29,10 @@ def _get_current_version() -> str:
         pyproject = root / "pyproject.toml"
         if pyproject.is_file():
             data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-            return str(data.get("project", {}).get("version", "1.5.14"))
+            return str(data.get("project", {}).get("version", "2.0.0"))
     except Exception:
         pass
-    return "1.5.14"
+    return "2.0.0"
 
 
 def detect_installation(

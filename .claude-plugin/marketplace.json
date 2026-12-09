@@ -5,15 +5,15 @@
     "url": "https://github.com/oxbshw"
   },
   "metadata": {
-    "description": "Give any AI agent the ability to actually watch video.",
-    "version": "1.5.14"
+    "description": "Give any AI agent a local-first AI Video Analysis Engine.",
+    "version": "2.0.0"
   },
   "plugins": [
     {
       "name": "watch-skill",
       "source": ".",
-      "description": "Watch, index, ask, and iterate on video (THE LOOP). Persistent index, self-healing answers, and a local lessons store — Windows/Linux/macOS.",
-      "version": "1.5.14",
+      "description": "Local-first AI Video Analysis Engine: scene-aware perception, OCR, transcription, persistent cross-video memory, and cited evidence over MCP, CLI, and REST.",
+      "version": "2.0.0",
       "author": {
         "name": "Watch Skill contributors",
         "url": "https://github.com/oxbshw/watch-skill"
@@ -27,7 +27,7 @@
         "skill",
         "transcription",
         "ocr",
-        "the-loop",
+        "video-analysis",
         "youtube"
       ]
     }

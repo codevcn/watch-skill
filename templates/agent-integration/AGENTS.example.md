@@ -46,27 +46,24 @@ a persistent, searchable store.
    something; `watch-skill library ask "<question>"` to SYNTHESIZE an
    answer no single video holds (per-video timestamp citations included;
    its refusal is as trustworthy as `ask`'s).
-5. **Zooming in:** `watch-skill watch` with `--start/--end` samples that
-   window densely (up to 2 fps).
-6. **Verifying your own UI/visual work (THE LOOP):**
-   `watch-skill loop start "<url|screen:|window:<title>|file>" "<pass criteria>"`
-   → returns structured issues with suggested fixes. Apply fixes in code, then
-   `watch-skill loop iterate <loop_id>` until it passes. The loop never edits
-   code — you do.
-7. **Recording without critique:** `watch-skill capture "<target>" --duration 10`.
-8. **Structure from an indexed video:** `watch-skill extract chapters <video>`
+5. **Zooming in & inspecting:** `watch-skill watch` with `--start/--end`
+   samples densely; `watch-skill info <video>` / `timeline` / `summarize` /
+   `compare` inspect metadata, coverage, and cross-video diffs.
+6. **Structure from an indexed video:** `watch-skill extract chapters <video>`
    (titled chapters), `watch-skill extract bug-report <video>` (where the
    error appears: timestamp + frame + OCR text), `watch-skill extract hook
    <video>` (opening-seconds score for creators).
-9. **Many videos at once:** `watch-skill batch "<playlist-or-folder>"` —
+7. **Many videos at once:** `watch-skill batch "<playlist-or-folder>"` —
    one persistent index for the whole set; then `search`/`ask` span it.
-10. **Hand-off:** `watch-skill viewer <video>` renders a single offline
+8. **Hand-off:** `watch-skill viewer <video>` renders a single offline
     HTML page — frames, transcript, every cached answer with evidence.
-11. **Vision provider:** the agent and model vendor are independent. If visual
-    synthesis or verification is needed, use `watch-skill setup-vision` with
-    the provider the user already has: `anthropic`, `openai`, `gemini`,
-    `openrouter`, or the optional local `ollama`. Never request a secret in
-    chat or silently switch providers.
+9. **Vision provider:** the agent and model vendor are independent. If visual
+    synthesis is needed, use `watch-skill setup-vision` with the provider the
+    user already has: `anthropic`, `openai`, `gemini`, `openrouter`, or local
+    `ollama`. Never request a secret in chat or silently switch providers.
+10. **Storage management:** `watch-skill stats --disk --json` inspects
+    category/quota usage (`10 GiB` default); `watch-skill clean --all` frees
+    expired temps, orphans, and excess cache without touching indexed videos.
 
 ## Error handling
 
@@ -84,7 +81,7 @@ retry the same command verbatim.
 ## Machine-to-machine surfaces
 
 - MCP server: `watch-skill serve` (stdio) or `watch-skill serve --http`
-  (streamable HTTP on :8747) — 39 tools; the full reference is
+  (streamable HTTP on :8747) — 23 tools; the full reference is
   [`docs/tools/README.md`](../../docs/tools/README.md).
 - REST API: `watch-skill api` (OpenAPI spec at `http://127.0.0.1:8748/openapi.json`).
 - Python: `from watch_skill.watch import watch`.

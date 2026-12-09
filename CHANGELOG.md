@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.0.0 — 2026-12-09
+
+Converted Watch Skill into a **Pure AI Video Analysis Engine**:
+
+- **Pruned non-video subsystems**: Removed THE LOOP, live capture/browser automation, observer workflows, DeepWatch Electron/Node workspace, stdio Bridge, and MCP workspace apps (`23` cohesive MCP tools with full CLI & REST parity; MCP discovery schema reduced by ~44.8%).
+- **Hybrid Perception Engine**: Added single-pass grouped FFmpeg decode (`extract_frames_at`), decoded container `pts_time` normalization across CFR/VFR/non-zero-start containers, explicit timestamp protection (`perceive.budget_exceeded` + dedup/FPS bypass), temporal/scene/8x5-tile dedup, single-worker `Det.limit_side_len=576` RapidOCR with pixel-digest reuse, and forward DB schema migration `v11` (`fps`, `codec`, `coverage_json`).
+- **Storage Lifecycle**: Added cross-process storage locks, `10 GiB` data quota / `4 GiB` cache LRU / `2 GiB` min-free defaults, full category inventory (`stats --disk`), active-job and symlink/junction cleanup guards, atomic `.deleting.*` tombstones, explicit `--evict-videos --yes` / `--legacy --yes`, and `jobs` migration `v2` settling legacy `finalize_live` rows.
+- **Skills & Packaging**: Consolidated `skills/` into eight canonical skills, updated docs/CI/packaging to `2.0.0`, and aligned Windows Inno Setup installer cleanup.
+
 ## DeepWatch v0.1.2 — 2026-09-08
 
 Moves with Watch Skill 1.4.1, and carries the gate work that release needed.
@@ -484,7 +493,7 @@ The package pages also state the compatibility policy their version actually
 offers: **stable means tested, documented and supported — not 1.0.** `0.x` has
 no compatibility guarantee across minor versions, so a `0.MINOR` bump may
 change or remove surface and a patch will not.
-[`workspace/docs/install-and-upgrade.md`](workspace/docs/install-and-upgrade.md)
+`workspace/docs/install-and-upgrade.md`
 is the new page for both products, including why `deepwatch setup` after an
 upgrade is not optional and why a downgrade is not supported.
 
@@ -509,7 +518,7 @@ does not have one. Every release after it goes through the workflow, with
 `--provenance` and a protected environment in front of it. Saying so here is
 better than letting somebody find it as a missing badge.
 
-[`docs/releasing.md`](workspace/docs/releasing.md) now carries the
+`workspace/docs/releasing.md` now carries the
 `npm trust github` loop that configures all twenty publishers from a terminal,
 and the `npm trust list` read-back that proves each one exists — the failure
 being guarded against is a publisher that was silently not created on the

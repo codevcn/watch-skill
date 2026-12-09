@@ -1,6 +1,6 @@
 ---
 name: video-memory
-version: "1.5.14"
+version: "2.0.0"
 description: The user asks about videos watched in the past or across sessions — "have we watched anything about X", "which video showed that error", "what did that meeting decide", "search my videos", or a question that spans several videos. Use this to search and answer from the persistent cross-video index instead of saying you don't remember.
 license: MIT
 user-invocable: true
@@ -62,4 +62,4 @@ the right tool; then `ask` the hit video.
 
 A playlist or a folder of recordings goes in as one call —
 `watch-skill batch "<playlist-or-folder>"` — and the whole set becomes
-searchable memory (see `watching-videos`).
+searchable memory (see `watch`).

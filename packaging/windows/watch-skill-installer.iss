@@ -1,6 +1,6 @@
 ; Inno Setup script for Watch Skill Windows Installer
 #ifndef MyAppVersion
-#define MyAppVersion "1.5.14"
+#define MyAppVersion "2.0.0"
 #endif
 
 [Setup]
@@ -34,14 +34,14 @@ Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
 Source: "..\..\dist\watch-skill\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
-Source: "..\..\skills\watch-video-extra\SKILL.md"; DestName: "watch-video-extra-SKILL.md"; Flags: dontcopy
+Source: "..\..\skills\watch\SKILL.md"; DestName: "watch-SKILL.md"; Flags: dontcopy
 
 #include "common.iss"
 
 [Code]
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  TempExtraSkill, GeminiSkillBase, ClaudeSkillBase: string;
+  TempWatchSkill, GeminiSkillBase, ClaudeSkillBase: string;
   ResultCode: Integer;
 begin
   if CurStep = ssPostInstall then
@@ -49,18 +49,24 @@ begin
     // Add application directory to HKCU Path
     AddPathEntry(ExpandConstant('{app}'));
 
-    // Extract MCP-first skill file to temporary directory
-    ExtractTemporaryFile('watch-video-extra-SKILL.md');
-    TempExtraSkill := ExpandConstant('{tmp}\watch-video-extra-SKILL.md');
+    // Extract consolidated watch skill file to temporary directory
+    ExtractTemporaryFile('watch-SKILL.md');
+    TempWatchSkill := ExpandConstant('{tmp}\watch-SKILL.md');
 
-    // Safe deploy watch-video-extra to Gemini and Claude skills (respects unmanaged pre-existing skills)
-    // Also clean up any legacy managed watch-video-cli skill from earlier installer versions
+    // Safe deploy watch skill to Gemini and Claude skills (respects unmanaged pre-existing skills)
+    // and clean up any legacy managed v1.x skills (watch-video-extra/cli, watching-videos, the-loop)
     GeminiSkillBase := ExpandConstant('{%USERPROFILE}\.gemini\config\skills');
     ClaudeSkillBase := ExpandConstant('{%USERPROFILE}\.claude\skills');
-    SafeDeploySkill(TempExtraSkill, AddBackslash(GeminiSkillBase) + 'watch-video-extra');
-    SafeDeploySkill(TempExtraSkill, AddBackslash(ClaudeSkillBase) + 'watch-video-extra');
+    SafeDeploySkill(TempWatchSkill, AddBackslash(GeminiSkillBase) + 'watch');
+    SafeDeploySkill(TempWatchSkill, AddBackslash(ClaudeSkillBase) + 'watch');
+    RemoveManagedSkill(AddBackslash(GeminiSkillBase) + 'watch-video-extra');
     RemoveManagedSkill(AddBackslash(GeminiSkillBase) + 'watch-video-cli');
+    RemoveManagedSkill(AddBackslash(GeminiSkillBase) + 'watching-videos');
+    RemoveManagedSkill(AddBackslash(GeminiSkillBase) + 'the-loop');
+    RemoveManagedSkill(AddBackslash(ClaudeSkillBase) + 'watch-video-extra');
     RemoveManagedSkill(AddBackslash(ClaudeSkillBase) + 'watch-video-cli');
+    RemoveManagedSkill(AddBackslash(ClaudeSkillBase) + 'watching-videos');
+    RemoveManagedSkill(AddBackslash(ClaudeSkillBase) + 'the-loop');
 
     // Register MCP server (`watch-skill serve`) with detected agents safely
     try
@@ -85,9 +91,15 @@ begin
     // Remove managed skills cleanly only if ownership marker exists
     GeminiSkillBase := ExpandConstant('{%USERPROFILE}\.gemini\config\skills');
     ClaudeSkillBase := ExpandConstant('{%USERPROFILE}\.claude\skills');
+    RemoveManagedSkill(AddBackslash(GeminiSkillBase) + 'watch');
     RemoveManagedSkill(AddBackslash(GeminiSkillBase) + 'watch-video-extra');
     RemoveManagedSkill(AddBackslash(GeminiSkillBase) + 'watch-video-cli');
+    RemoveManagedSkill(AddBackslash(GeminiSkillBase) + 'watching-videos');
+    RemoveManagedSkill(AddBackslash(GeminiSkillBase) + 'the-loop');
+    RemoveManagedSkill(AddBackslash(ClaudeSkillBase) + 'watch');
     RemoveManagedSkill(AddBackslash(ClaudeSkillBase) + 'watch-video-extra');
     RemoveManagedSkill(AddBackslash(ClaudeSkillBase) + 'watch-video-cli');
+    RemoveManagedSkill(AddBackslash(ClaudeSkillBase) + 'watching-videos');
+    RemoveManagedSkill(AddBackslash(ClaudeSkillBase) + 'the-loop');
   end;
 end;

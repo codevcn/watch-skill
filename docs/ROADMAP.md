@@ -59,72 +59,21 @@ selection, smaller models, and the freshness semantics that already label a
 late reading as historical are what keep a slow model honest instead of
 misleading.
 
-**A footprint small enough to leave installed.** Ten skills cost about 1,259
-discovery tokens every session before an agent does anything. Progressive
-disclosure and consolidation are how the product stays installed rather than
-being removed for being expensive to have around.
+**A footprint small enough to leave installed.** In v2.0, the skills library was consolidated from 1,259 discovery tokens down into eight portable `SKILL.md` workflows alongside a trimmed 23-tool MCP contract.
 
 ## Status of the current tree
 
-Stated plainly rather than left implicit. Anything listed as planned is a
-design that is not built, not a feature that half-works.
+Watch Skill 2.0 focuses strictly on pure local-first video perception, persistent indexing, cited evidence retrieval, and lifecycle hygiene ([verification.md](verification.md)).
 
-### Available
+### Shipped in v2.0
 
-These shipped and carry evidence. They are listed because earlier revisions of
-this roadmap described them as gaps.
-
-- **Live browser sessions** emit synchronized pixel and structured
-  (DOM, console, network) evidence — [live browser](guides/live-browser.md).
-- **Browser Runtime operator mode** drives a browser and verifies its own
-  actions, sharing one browser subsystem with observer mode —
-  [browser runtime](browser-runtime.md).
-- **Live triggers and the Observer Loop** evaluate declared conditions against
-  a running session — [observer loop](guides/observer-loop.md).
-- **The MCP App** ships as a `ui://` resource with app-only tools —
-  [the MCP App](guides/mcp-app.md).
-- **Semantic live vision has a real-model result.** A local VLM produces
-  observations inside a running session, persisted with provenance and readable
-  from a fresh process — [VLM performance](vlm-performance.md) has the
-  latency, memory, and failure modes.
+- **Hybrid grouped + sparse frame perception** with decoded PTS normalization, explicit timestamp protection, tile-aware dedup, single-worker `Det.limit_side_len=576` RapidOCR with pixel reuse, and persisted `coverage_json`.
+- **Inspectable persistent index**: `get_video_info`, `get_timeline`, `summarize_video`, and `compare_videos` across MCP, CLI, REST, and Python.
+- **Storage quota & lifecycle enforcement**: cross-process locks, 10 GiB quota / 4 GiB cache defaults, active-job & junction/symlink guards, and explicit video eviction.
 
 ### Known gaps
 
-- **Live speech recognition needs the optional model.** Audio capture,
-  chunking, timestamping and event publication run on every test. Recognition
-  uses faster-whisper, an optional extra; without it a session reports
-  `asr: degraded, model_unavailable` and continues visually. Real recognition
-  has an opt-in gate (`WATCHSKILL_TEST_REAL_ASR=1`) measured against a locally
-  synthesized fixture: **WER 0.0 over 20 reference words, 0.27x realtime,
-  faster-whisper tiny int8 on CPU.** That is clean synthetic speech, an easier
-  problem than a real recording — see [testing.md](testing.md).
-- **Local VLM inference is slow on CPU-only hardware.** Tens of seconds per
-  inference on the 8 GiB reference class. It is asynchronous evidence, never an
-  interactive path, and a session without the model continues without it.
-- **Some verification check types are still absent.** DOM locator, browser
-  console, and live evidence assertions exist. Accessibility assertions,
-  failed-request assertions, and test-report ingestion are designed and not
-  built — see [verification.md](verification.md). They are missing rather than
-  stubbed, because a check that always passes is worse than no check.
-- **`remote_attested` is defined and not implemented**, on purpose. See
-  [DECISIONS.md](DECISIONS.md).
-- **Capture is not machine-tested off Windows.**
-  `watch-skill capture-capabilities` reports every kind with how its answer was
-  established, so nothing claims support it has not earned — macOS screen is
-  `degraded` (ScreenCaptureKit unimplemented, permission unprobeable) and
-  Wayland is `unavailable` (the PipeWire/portal path does not exist). Detection
-  is tested in CI on every platform; hardware capture is not, because the
-  runners have no camera, microphone, or desktop session. See
-  [capture-capabilities.md](capture-capabilities.md).
-- **The ten skills are not consolidated.** `benchmarks/skill_tokens.py`
-  measures the current cost — 1,259 discovery tokens every session across ten
-  skills, 5,232 body tokens total — and the four-skill progressive-disclosure
-  design is not built. The overlap between `watch` / `watching-videos` /
-  `asking-with-evidence` / `video-memory` is real and unaddressed. The number
-  is a baseline, not a result.
-- **There is no plugin entry-point SDK, TypeScript SDK, or adoption
-  analytics.** Backends are internal protocols; external plugins cannot
-  register.
+- **Live speech recognition needs the optional model.** Recognition uses `faster-whisper` (`[whisper]` / `[all]`); offline tests verify transport using `DeterministicASR` — see [testing.md](testing.md).
 
 ## Named work, by theme
 

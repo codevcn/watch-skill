@@ -151,9 +151,9 @@ agent are in [agents/README.md](agents/README.md).
 
 - [Configuration](configuration.md) — every environment variable, config
   key, and CLI flag.
-- [Tool reference](tools/README.md) — all 39 MCP tools with parameters,
+- [Tool reference](tools/README.md) — all 23 MCP tools with parameters,
   defaults, and their REST twins.
-- [Guides](guides/) — YouTube analysis, Arabic in / Arabic out, THE LOOP,
+- [Guides](guides/youtube-analysis.md) — YouTube analysis, Arabic in / Arabic out,
   and the lessons + savings workflow.
 - [Architecture](architecture.md) — how the pipeline, the three surfaces,
   and the self-healing answer loop fit together.

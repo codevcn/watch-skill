@@ -1,4 +1,4 @@
-"""The skills library ships nine agent-facing skills, each a valid
+"""The skills library ships eight agent-facing skills (1 user-invocable + 7 auto-trigger), each a valid
 trigger surface: parseable frontmatter, a description an agent can route
 on without being told a tool name, and a version that agrees with
 pyproject.
@@ -19,13 +19,11 @@ ROOT = Path(__file__).resolve().parents[1]
 # Top level, where the skills CLI looks — see test_plugin_packaging.py.
 SKILLS_DIR = ROOT / "skills"
 
-# The library: every skill the plugin promises. `watch` is the original
-# user-invocable command-style skill; the other nine are the v1.0
-# auto-trigger library.
+# The library: every skill the plugin promises. `watch` is the consolidated
+# user-invocable entrypoint (MCP + CLI + storage/evidence discipline); the
+# remaining seven are the focused auto-trigger capability skills.
 LIBRARY = [
-    "watching-videos",
     "asking-with-evidence",
-    "the-loop",
     "learning-from-mistakes",
     "extracting-structure",
     "video-memory",

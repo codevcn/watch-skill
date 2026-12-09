@@ -2,8 +2,8 @@
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "watch-skill",
   "displayName": "Watch Skill",
-  "version": "1.5.14",
-  "description": "Give the agent a video input via Watch Skill: watch, index, ask, and iterate (THE LOOP).",
+  "version": "2.0.0",
+  "description": "Local-first AI Video Analysis Engine for agents: watch, perceive, OCR, transcribe, index, and answer with timestamped evidence.",
   "author": {
     "name": "Watch Skill contributors",
     "url": "https://github.com/oxbshw/watch-skill"
@@ -11,7 +11,7 @@
   "homepage": "https://github.com/oxbshw/watch-skill",
   "repository": "https://github.com/oxbshw/watch-skill",
   "license": "MIT",
-  "keywords": ["video", "vision", "mcp", "transcription", "ocr", "the-loop"],
+  "keywords": ["video", "vision", "mcp", "transcription", "ocr", "video-analysis"],
   "skills": "./skills/",
   "commands": "./commands/",
   "mcpServers": "./.mcp.json"

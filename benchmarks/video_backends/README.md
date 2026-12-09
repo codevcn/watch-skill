@@ -100,8 +100,7 @@ Two properties keep the answer honest:
 
 ```bash
 watch-skill bench video-backend adversal \
-  --real-media /path/to/clip.mp4 \
-  --real-probes 20
+  --from-raw benchmarks/video_backends/adversal/raw/benchmark.json
 ```
 
 Half the probes land exactly on the frame grid and half deliberately between

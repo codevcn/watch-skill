@@ -30,16 +30,19 @@ payloads.
 
 | Variable | Type | Default | Effect |
 |---|---|---|---|
-| `WATCHSKILL_DATA_DIR` | path | `~/.watch-skill` | Root for the cache, index, frames, loops, lessons, health log, and managed binaries. A pre-rename `~/.agentvision/` dir is migrated here automatically once (only when this is left at its default). |
-| `WATCHSKILL_BIN_DIR` | path | `<data_dir>/bin` | Where managed portable binaries (ffmpeg, yt-dlp, deno) are bootstrapped. Binaries here are preferred over PATH so a self-healing update controls what actually runs. |
-| `WATCHSKILL_CACHE_MAX_BYTES` | int | `21474836480` (20 GiB) | Download-cache size cap; least-recently-used entries are evicted beyond it. |
+| `WATCHSKILL_DATA_DIR` | path | `~/.watch-skill` | Root for cache, index, frames, jobs, lessons, models, logs, health log, and managed binaries. |
+| `WATCHSKILL_BIN_DIR` | path | `<data_dir>/bin` | Where managed portable binaries (ffmpeg, yt-dlp, deno) are bootstrapped. |
+| `WATCHSKILL_CACHE_MAX_BYTES` | int | `4294967296` (4 GiB) | Download-cache size cap; LRU eviction beyond this. |
+| `WATCHSKILL_DATA_MAX_BYTES` | int | `10737418240` (10 GiB) | Total managed quota cap for `<data_dir>`. |
+| `WATCHSKILL_DATA_WARN_RATIO` | float | `0.8` | Warn in `doctor` / `stats --disk` once usage reaches this fraction of `data_max_bytes`. |
+| `WATCHSKILL_MIN_FREE_BYTES` | int | `2147483648` (2 GiB) | Minimum volume free space required before downloads or indexing. |
+| `WATCHSKILL_TEMP_TTL_SECONDS` | int | `86400` | Seconds before stale files in `<data_dir>/tmp` are reclaimed by `clean`. |
+| `WATCHSKILL_AUTO_EVICT_INDEXED` | bool | `false` | Never auto-delete indexed videos on quota pressure without explicit `clean --evict-videos --yes`. |
 
-Derived paths (not directly settable — they follow `data_dir`):
-`<data_dir>/cache` (downloads), `<data_dir>/index.db` (SQLite index),
-`<data_dir>/frames` (kept frames), `<data_dir>/loops` (loop iterations),
-`<data_dir>/lessons.db` (lessons store), `<data_dir>/evals` (exported eval
-cases), `<data_dir>/health.jsonl` (incident log),
-`<data_dir>/models/ocr` (per-script OCR models).
+Derived paths (follow `data_dir`): `<data_dir>/cache`, `<data_dir>/index.db`,
+`<data_dir>/jobs.db`, `<data_dir>/frames`, `<data_dir>/tmp`,
+`<data_dir>/lessons.db`, `<data_dir>/evals`, `<data_dir>/exports`,
+`<data_dir>/logs`, `<data_dir>/health.jsonl`, `<data_dir>/models/ocr`.
 
 ### Perception
 
@@ -67,8 +70,7 @@ cases), `<data_dir>/health.jsonl` (incident log),
 
 All keys are optional. With none set, Watch Skill runs local-only: captions,
 local Whisper, local OCR, local embeddings. Vision-dependent features (scene
-descriptions, the answer verify pass, THE LOOP's critic) need at least one
-provider — cloud or a local Ollama.
+descriptions and visual verify passes) need a configured provider or local Ollama.
 
 The agent client and model provider are independent. Configure the provider
 whose key you already use; all skills, MCP clients, framework adapters, and
@@ -136,22 +138,19 @@ pass `--cheap-model` / `--strong-model` rather than waiting for a release.
 | `WATCHSKILL_OLLAMA_BASE_URL` | str | `http://127.0.0.1:11434` | Base URL of a local (or remote) Ollama server. Keyless. |
 | `WATCHSKILL_VISION_CHEAP_PROVIDER` | str | `anthropic` | Provider for bulk work: scene descriptions, first verify pass. Any name from the provider table above. |
 | `WATCHSKILL_VISION_CHEAP_MODEL` | str | `claude-haiku-4-5-20251001` | Model for the cheap tier. |
-| `WATCHSKILL_VISION_STRONG_PROVIDER` | str | `anthropic` | Provider for final answers, low-confidence verification, and the loop critic. |
+| `WATCHSKILL_VISION_STRONG_PROVIDER` | str | `anthropic` | Provider for final answers and low-confidence verification passes. |
 | `WATCHSKILL_VISION_STRONG_MODEL` | str | `claude-sonnet-5` | Model for the strong tier. |
 | `WATCHSKILL_COST_CEILING_USD` | float | `1.0` | Pre-call cost guard: a single cloud vision call whose estimated cost exceeds this raises `vision.cost_ceiling` instead of running. |
 | `WATCHSKILL_COST_POLICY` | str | `cheapest` | Which model tiers may be used: `cheapest` (cheapest path that clears confidence), `quality_first` (straight to the strong tier), `offline_only` (local providers only). `offline_only` is now enforced **everywhere**, not just in the answer ladder: no frame, audio payload, or transcript reaches a cloud provider, including at indexing time. See [cost.md](cost.md). |
 | `WATCHSKILL_OFFLINE` | bool | `false` | Hard offline mode: **zero** outbound network calls, source acquisition included. A remote URL returns `acquire.offline_denied` unless it is already cached locally. Separate from `COST_POLICY`, which governs money rather than data leaving the machine. |
 | `WATCHSKILL_SCENE_DESCRIPTIONS` | str | `auto` | Where indexing-time scene descriptions run: `off`, `local`, `cloud`, `auto`. `auto` picks local and **never upgrades itself to cloud** — a configured API key is not consent to upload every frame of every video. |
 | `WATCHSKILL_PROVIDER_ALLOWLIST` | str | unset | Comma-separated providers that may be called at all. Empty means any configured provider. A provider off the list is refused with `policy.*_denied` before its key is read. |
-| `WATCHSKILL_COST_CEILING_RUN_USD` | float | `5.0` | Ceiling for everything **one run** spends together — indexing descriptions, answers, loop critics, library synthesis, extraction, verification — not just follow-up questions. Passing it raises `policy.run_cost_ceiling`. |
+| `WATCHSKILL_COST_CEILING_RUN_USD` | float | `5.0` | Ceiling for everything **one run** spends together — indexing descriptions, answers, library synthesis, extraction — passing it raises `policy.run_cost_ceiling`. |
 | `WATCHSKILL_OCR_BACKEND` | str | `auto` | `auto` = RapidOCR, with tesseract auto-routed ONLY for scripts RapidOCR cannot read (Lao/Khmer/Myanmar/Tibetan). Force `rapidocr`/`tesseract`/`surya` to override; surya is opt-in only — its models want more RAM than an 8 GB box has. |
 | `WATCHSKILL_EMBEDDING_MODEL` | str | unset | Opt-in retrieval upgrade for NEW indexes: any fastembed model, e.g. `BAAI/bge-m3` or `intfloat/multilingual-e5-large`. Existing indexes keep the model pinned in their meta (vectors from two models never mix). The big models cost ~2 GB+ RAM at query time — skip this on 8 GB machines. |
-| `WATCHSKILL_WEBHOOK_URL` | str | unset | POST every monitor event here as JSON (n8n/Zapier/your endpoint). At-least-once, 3 attempts with backoff; `events.jsonl` is written regardless. Schema in [docs/packs/monitoring-ops.md](packs/monitoring-ops.md). |
-| `WATCHSKILL_WEBHOOK_SECRET` | secret | unset | When set, events carry `X-WatchSkill-Signature: sha256=<HMAC-SHA256 of the body>` for receiver-side verification. |
 | `WATCHSKILL_VISION_BATCH_SIZE` | int | `8` | Frames per `describe_frames` call. Use 2–4 for small local models — large image batches overflow their context. |
 | `WATCHSKILL_VISION_TIMEOUT_SECONDS` | float | `180.0` | HTTP timeout for cloud vision calls. |
 | `WATCHSKILL_VISION_LOCAL_TIMEOUT_SECONDS` | float | `900.0` | Timeout for local (Ollama) vision calls — CPU model loads can take minutes. |
-| `WATCHSKILL_CRITIC_FRAME_CAP` | int | `10` | Max frames sent to the loop critic in one call. Use 4 for local models. |
 
 ### Self-healing answers
 
@@ -276,8 +275,8 @@ directory. `VIDEO` is a video_id or the original source. No flags.
 
 ### `watch-skill stats`
 
-Print lifetime answer count and estimated tokens saved vs raw-frame
-injection. No flags.
+Print lifetime token savings, optional spend breakdown (`--cost`), or complete
+`<data_dir>` disk/quota inventory (`--disk [--top N] [--json]`).
 
 ### `watch-skill list`
 
@@ -286,38 +285,7 @@ List indexed videos (`id  duration  title`). No flags.
 ### `watch-skill search QUERY`
 
 Hybrid keyword + semantic search across every indexed video; prints
-timestamped hits grouped by video. No flags.
-
-### `watch-skill capture TARGET`
-
-Record a URL session (headless browser), the screen (`screen:`), a window
-(`window:<exact title>`), or adopt an existing video file.
-
-| Flag | Type | Default | Effect |
-|---|---|---|---|
-| `--duration` | float | `10.0` | Recording length in seconds. |
-| `--script` | JSON string | none | Interaction script: a JSON list of steps (`goto`/`click`/`fill`/`scroll`/`wait`) executed in the browser session. |
-| `--out-dir` | path | temp dir | Where the recording lands. |
-
-### `watch-skill loop start TARGET PASS_CRITERIA`
-
-Capture + critique the first loop iteration; prints `loop_id` and
-structured issues. Requires a vision provider (the critic is a model call).
-
-| Flag | Type | Default | Effect |
-|---|---|---|---|
-| `--script` | JSON string | none | Same interaction-script format as `capture`. |
-| `--max-iterations` | int | `5` | Stop condition. |
-| `--duration` | float | `8.0` | Recording length per iteration in seconds. |
-
-### `watch-skill loop iterate LOOP_ID`
-
-Re-capture + re-critique after you applied fixes; diffs against the previous
-iteration. No flags.
-
-### `watch-skill loop status LOOP_ID`
-
-Show a loop's persisted state and score history. No flags.
+timestamped hits grouped by video.
 
 ### `watch-skill setup`
 
@@ -332,18 +300,22 @@ any existing file first.
 
 ### `watch-skill clean`
 
-Reclaim disk: bounded cache, bounded loop archives, orphaned frames.
+Reclaim disk safely: bounded download cache, orphaned frames, expired temp
+files, or explicit indexed video/legacy cleanup.
 
 | Flag | Type | Default | Effect |
 |---|---|---|---|
 | `--cache` | flag | off | Evict the download cache down to its size cap. |
-| `--all-cache` | flag | off | Empty the download cache entirely. |
-| `--loops` | flag | off | Keep only the most recent loops. |
-| `--keep-loops` | int | `10` | How many recent loops `--loops` keeps. |
+| `--all-cache` | flag | off | Empty the download cache entirely (excluding active jobs). |
+| `--tmp` | flag | off | Clean expired files in `<data_dir>/tmp` and incomplete `.deleting.*` deletions. |
 | `--orphans` | flag | off | Remove frame dirs for videos no longer in the index. |
 | `--cache-answers` | flag | off | Clear the semantic answer cache. |
-| `--all` | flag | off | Shorthand for `--cache --loops --orphans`. |
+| `--evict-videos` | flag | off | Evict oldest indexed videos (requires `--yes` or `--dry-run`). |
+| `--legacy` | flag | off | Remove pre-2.0 legacy folders (requires `--yes` or `--dry-run`). |
+| `--yes`, `-y` | flag | off | Confirm destructive eviction/legacy cleanup. |
+| `--all` | flag | off | Shorthand for `--cache --orphans --tmp`. |
 | `--dry-run` | flag | off | Report what would be freed; delete nothing. |
+| `--json` | flag | off | Emit structured JSON output. |
 
 ### `watch-skill lessons add VIDEO QUESTION WRONG CORRECTION`
 

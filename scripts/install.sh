@@ -70,10 +70,9 @@ else
 fi
 
 # --- dependencies + self-healing doctor --------------------------------------
-# `standard` is frames + retrieval + MCP (~200 MB). `all` adds OCR, local
-# Whisper, REST, and the browser used by THE LOOP (~600 MB). `doctor` names
-# whatever is missing and prints the command that adds it, so starting small
-# is safe.
+# `standard` is frames + OCR + retrieval + MCP (~200 MB). `all` adds local
+# Whisper and the REST API (~600 MB). `doctor` names whatever is missing and
+# prints the command that adds it, so starting small is safe.
 step "Installing dependencies (uv sync --extra $EXTRAS)"
 cd "$INSTALL_DIR"
 uv sync --extra "$EXTRAS"

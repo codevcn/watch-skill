@@ -121,7 +121,7 @@ SKILLS_DIR = ROOT / "skills"
 def test_skills_live_at_the_top_level_where_the_skills_cli_looks() -> None:
     assert SKILLS_DIR.is_dir(), "npx skills expects a top-level skills/ directory"
     found = sorted(p.parent.name for p in SKILLS_DIR.glob("*/SKILL.md"))
-    assert len(found) >= 10, f"expected the full skill library, found {found}"
+    assert len(found) == 8, f"expected the 8 canonical skills, found {found}"
     assert "watch" in found, "the entry-point skill must be discoverable"
 
 
