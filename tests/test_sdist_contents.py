@@ -14,6 +14,7 @@ are inspected from the same run.
 """
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -57,6 +58,13 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
         [sys.executable, "-m", "build", "--outdir", str(out)],
         cwd=REPO, capture_output=True, text=True,
     )
+    if result.returncode != 0:
+        uv_bin = shutil.which("uv")
+        if uv_bin:
+            result = subprocess.run(
+                [uv_bin, "build", "--offline", "--out-dir", str(out)],
+                cwd=REPO, capture_output=True, text=True,
+            )
     if result.returncode != 0:
         pytest.skip(f"python -m build is unavailable here: {result.stderr[-400:]}")
     return next(out.glob("*.whl")), next(out.glob("*.tar.gz"))

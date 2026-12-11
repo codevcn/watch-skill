@@ -163,6 +163,13 @@ class TestTheDistributionsCarryNothingStale:
             cwd=REPO, capture_output=True, text=True,
         )
         if result.returncode != 0:
+            uv_bin = shutil.which("uv")
+            if uv_bin:
+                result = subprocess.run(
+                    [uv_bin, "build", "--offline", "--out-dir", str(out)],
+                    cwd=REPO, capture_output=True, text=True,
+                )
+        if result.returncode != 0:
             pytest.skip(f"python -m build is unavailable here: {result.stderr[-400:]}")
         return next(out.glob("*.whl")), next(out.glob("*.tar.gz"))
 

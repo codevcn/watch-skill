@@ -315,3 +315,40 @@ def test_execution_plan_marks_a_local_provider_as_loopback() -> None:
 def test_secrets_never_appear_in_the_policy_snapshot(every_key_set: None) -> None:
     snapshot = repr(get_policy().to_dict())
     assert "sk-test" not in snapshot
+
+
+def test_offline_mode_blocks_raw_sockets_and_never_suggests_cloud_stt_bypass(
+    tmp_path: Path, every_key_set: None, no_network: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
+    from watch_skill.acquire import acquire
+    from watch_skill.errors import AcquisitionError
+    from watch_skill.transcribe.cloud import transcribe_cloud
+    from watch_skill.vision.client import VisionClient
+
+    def deny_socket(*args, **kwargs):
+        no_network.append(f"socket:{args}")
+        raise AssertionError("raw socket connection attempted under WATCHSKILL_OFFLINE=1")
+
+    monkeypatch.setattr(socket, "create_connection", deny_socket)
+    monkeypatch.setattr(socket.socket, "connect", deny_socket)
+
+    monkeypatch.setenv("WATCHSKILL_OFFLINE", "1")
+    monkeypatch.setenv("WATCHSKILL_CLOUD_STT_ENABLED", "0")
+    reset_settings()
+
+    with pytest.raises(PolicyError) as audio_err:
+        transcribe_cloud(tmp_path / "x.mp4", tmp_path)
+    assert audio_err.value.code == "policy.audio_egress_denied"
+    assert "CLOUD_STT_ENABLED" not in (audio_err.value.fix or "")
+    assert "exit offline mode" in (audio_err.value.fix or "").lower()
+
+    with pytest.raises(AcquisitionError) as acq_err:
+        acquire("https://example.com/watch?v=123")
+    assert acq_err.value.code == "acquire.offline_denied"
+
+    with pytest.raises(PolicyError) as vis_err:
+        VisionClient(provider="openai", model="gpt-4o").generate("describe")
+    assert vis_err.value.code.startswith("policy.")
+    assert attempts_are_empty(no_network)

@@ -1,4 +1,4 @@
-<!-- mcp-name: io.github.oxbshw/watch-skill -->
+<!-- mcp-name: io.github.codevcn/watch-skill -->
 <div align="center">
 
 <img src="docs/assets/watch-skill-logo.svg" alt="Watch Skill — Dot Matrix Iris logo" width="96">
@@ -27,7 +27,7 @@
 
 [![CI](https://github.com/codevcn/watch-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/codevcn/watch-skill/actions/workflows/ci.yml)
 [![Windows Packaging](https://github.com/codevcn/watch-skill/actions/workflows/packaging-windows.yml/badge.svg)](https://github.com/codevcn/watch-skill/actions/workflows/packaging-windows.yml)
-[![Agent Skills](https://www.skills.sh/b/oxbshw/watch-skill)](https://www.skills.sh/oxbshw/watch-skill/watch)
+[![Agent Skills](https://www.skills.sh/b/codevcn/watch-skill)](https://www.skills.sh/codevcn/watch-skill/watch)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%C2%B7%20HTTP-8A2BE2)](docs/agents/README.md)
 
 [Start Here](#start-here) ·
@@ -94,7 +94,7 @@ Download the installer from **[GitHub Releases](https://github.com/codevcn/watch
 Watch Skill consolidates its workflows into **eight portable skills** (`skills/watch/SKILL.md` plus seven focused task skills):
 
 ```bash
-npx skills add oxbshw/watch-skill -g
+npx skills add codevcn/watch-skill -g
 ```
 
 Or copy the consolidated `/watch` entrypoint manually into Antigravity (`~/.gemini/config/skills/watch/SKILL.md`) or Claude Code (`~/.claude/skills/watch/SKILL.md`).
@@ -193,16 +193,9 @@ Browse all 14 examples in **[examples/](examples/README.md)**:
 
 ---
 
-## Measured Benchmarks
+## Upstream Reference Benchmarks (v1 Historical)
 
-Against a remote video API on the same real clips and scorer ([methodology](benchmarks/video_backends/README.md)):
-
-| Metric | Watch Skill | Baseline API |
-| --- | --- | --- |
-| Written-analysis groundedness | **89.7%** | 27.9% |
-| Citations per 100 words | **13.23** | 0.12 |
-| Frame delivery on real footage | **96.9%** | 31.2% |
-| Cue starts within 0.5s | **100%** | 25% |
+> **Note:** The comparison figures below come from the historical upstream v1.x evaluation methodology in [`benchmarks/video_backends/README.md`](benchmarks/video_backends/README.md) and have not been re-run against live remote APIs for v2.0.0. Local v2.0.0 throughput, OCR, and cache benchmarks are executed separately from the offline repo benchmark suite.
 
 ---
 

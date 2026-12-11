@@ -1,16 +1,16 @@
 {
   "name": "watch-skill",
-  "description": "Give any AI agent a video input: watch, remember with timestamped evidence, and verify the agent's own work through THE LOOP.",
-  "homepage": "https://github.com/oxbshw/watch-skill",
+  "description": "Local-first AI Video Analysis Engine: watch, perceive, OCR, transcribe, index, and query video via MCP, CLI, REST, and Python.",
+  "homepage": "https://github.com/codevcn/watch-skill",
   "license": "MIT",
-  "author": "oxbshw",
+  "author": "oxbshw (upstream), codevcn (v2.0 fork)",
   "keywords": [
     "video",
     "vision",
     "ocr",
     "transcription",
     "mcp",
-    "verification",
+    "semantic-search",
     "memory"
   ],
   "skills": "./skills"

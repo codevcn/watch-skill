@@ -33,8 +33,10 @@ def _require_cloud_enabled(backend: str | None = None) -> None:
     rule for *this run*. Offline mode overrides a standing yes, which is the
     point of having a policy at all.
     """
-    from watch_skill.policy import Channel, guard_egress  # noqa: PLC0415
+    from watch_skill.policy import Channel, get_policy, guard_egress  # noqa: PLC0415
 
+    if get_policy().offline:
+        guard_egress(Channel.AUDIO, provider=backend)
     if not get_settings().cloud_stt_enabled:
         raise TranscriptionError(
             "cloud STT is disabled (privacy default)",

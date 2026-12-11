@@ -86,13 +86,26 @@ class Decision:
     def raise_if_denied(self) -> None:
         if self.allowed:
             return
+        is_offline = "offline" in self.reason or "cloud model access is disabled" in self.reason
+        fix = _OFFLINE_FIXES[self.channel] if is_offline else _FIXES[self.channel]
         raise PolicyError(
             f"{self.channel.value} is not permitted: {self.reason}",
             code=f"policy.{self.channel.value}_denied",
-            fix=_FIXES[self.channel],
+            fix=fix,
             details={"channel": self.channel.value, "provider": self.provider,
                      "reason": self.reason},
         )
+
+
+_OFFLINE_FIXES: dict[Channel, str] = {
+    Channel.SOURCE: "pass a local video file path instead, or exit offline mode (unset WATCHSKILL_OFFLINE) only if network acquisition is authorized",
+    Channel.FRAMES: "use a local vision backend offline, or exit offline mode (unset WATCHSKILL_OFFLINE) only if cloud vision egress is explicitly authorized",
+    Channel.AUDIO: "use local whisper or subtitles/captions offline; to use cloud STT later, explicitly exit offline mode (unset WATCHSKILL_OFFLINE) when online egress is authorized",
+    Channel.TEXT: "use local inference/retrieval offline, or exit offline mode (unset WATCHSKILL_OFFLINE) only if cloud text egress is authorized",
+    Channel.CLOUD_MODEL: "cloud providers are blocked in offline mode; use local models or explicitly unset WATCHSKILL_OFFLINE",
+    Channel.LOCAL_MODEL: "local model calls are disabled by the current policy",
+    Channel.TELEMETRY: "Watch Skill sends no telemetry; this channel is permanently denied",
+}
 
 
 _FIXES: dict[Channel, str] = {

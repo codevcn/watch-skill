@@ -12,16 +12,13 @@ dynamic = ["readme"]
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "oxbshw" }]
-# What somebody would type looking for this, not a summary of the README.
-# PyPI matches these directly, and the previous seven named the ingredients
-# ("ffmpeg", "yt-dlp") rather than the job.
+maintainers = [{ name = "codevcn" }]
 keywords = [
-    "video", "video-understanding", "video-analysis", "screen-recording",
-    "agents", "ai-agent", "agent-tools", "agent-observability",
-    "mcp", "model-context-protocol",
-    "vision", "computer-vision", "ocr", "multimodal",
-    "transcription", "speech-to-text", "whisper",
-    "verification", "evidence", "receipts", "timestamps",
+    "video", "video-understanding", "video-analysis", "video-indexing",
+    "agents", "ai-agent", "mcp", "model-context-protocol",
+    "vision", "computer-vision", "ocr", "multimodal", "multimodal-rag",
+    "semantic-search", "keyframe-extraction", "transcription",
+    "speech-to-text", "whisper", "timestamps",
     "local-first", "ffmpeg", "yt-dlp",
 ]
 classifiers = [
@@ -36,8 +33,6 @@ classifiers = [
     "Topic :: Multimedia :: Sound/Audio :: Speech",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Scientific/Engineering :: Image Recognition",
-    "Topic :: Software Development :: Testing",
-    "Topic :: Software Development :: Quality Assurance",
     "Environment :: Console",
     "Intended Audience :: Information Technology",
 ]
@@ -56,6 +51,7 @@ perceive = [
     "opencv-python-headless>=5.0,<6",
     "imagehash>=4.3,<5",
     "Pillow>=12.3,<13",
+    "numpy>=2.4,<3",
 ]
 ocr = ["rapidocr>=3.9,<4", "onnxruntime>=1.27,<2", "python-bidi>=0.6,<1"]
 whisper = ["faster-whisper>=1.2,<2"]
@@ -81,13 +77,14 @@ watch-skill = "watch_skill.surfaces.cli.main:app"
 # PyPI renders these as the project sidebar, in this order. Every one points at
 # something that exists on `main`; a dead sidebar link is worse than a short one.
 [project.urls]
-Homepage = "https://github.com/oxbshw/watch-skill"
-Documentation = "https://github.com/oxbshw/watch-skill/tree/main/docs"
-"Getting started" = "https://github.com/oxbshw/watch-skill/blob/main/docs/getting-started.md"
-"Release proof" = "https://github.com/oxbshw/watch-skill/blob/main/docs/release-proof.md"
-Changelog = "https://github.com/oxbshw/watch-skill/blob/main/CHANGELOG.md"
-Issues = "https://github.com/oxbshw/watch-skill/issues"
-Source = "https://github.com/oxbshw/watch-skill"
+Homepage = "https://github.com/codevcn/watch-skill"
+Repository = "https://github.com/codevcn/watch-skill"
+Upstream = "https://github.com/oxbshw/watch-skill"
+Documentation = "https://github.com/codevcn/watch-skill/tree/main/docs"
+"Getting started" = "https://github.com/codevcn/watch-skill/blob/main/docs/getting-started.md"
+Changelog = "https://github.com/codevcn/watch-skill/blob/main/CHANGELOG.md"
+Issues = "https://github.com/codevcn/watch-skill/issues"
+Source = "https://github.com/codevcn/watch-skill"
 
 [dependency-groups]
 dev = ["pytest>=9.1,<10", "pytest-timeout>=2.4,<3", "ruff>=0.15,<0.17"]
@@ -129,17 +126,13 @@ exclude = [
 # workspace viewer's source. `scripts` are the maintenance entry points the
 # docs name.
 #
-# What is deliberately absent, each for its own reason: `workspace` is a
-# separate product, `upstream` is a vendored third party git does not track,
-# `tests` would publish credential-shaped fixtures for no one's benefit, and
-# `benchmarks` contributed nothing but stray READMEs.
+# What is deliberately excluded from the sdist: test suites/fixtures (`tests`)
+# and benchmark generators (`benchmarks`).
 #
-# `tests/test_sdist_contents.py` holds this policy to it.
+# `tests/test_sdist_contents.py` enforces this manifest boundary.
 
-# PyPI renders the long description on its own, so every relative path in
-# README.md would be a broken image or a dead link there. Rewrite them to
-# absolute GitHub URLs at build time and leave the file itself relative,
-# which is what makes it work on a branch or a fork.
+# PyPI renders the long description on its own, so relative paths in README.md
+# are rewritten to absolute GitHub URLs at build time.
 [tool.hatch.metadata.hooks.fancy-pypi-readme]
 content-type = "text/markdown"
 
@@ -149,13 +142,13 @@ path = "README.md"
 # <img src="docs/..."> and ![](docs/...) -> raw.githubusercontent.com
 [[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
 pattern = 'src="(?!https?://)([^"]+)"'
-replacement = 'src="https://raw.githubusercontent.com/oxbshw/watch-skill/main/\1"'
+replacement = 'src="https://raw.githubusercontent.com/codevcn/watch-skill/main/\1"'
 
 # [text](docs/guide.md) -> the file on GitHub. Anchors and absolute URLs
 # are left alone.
 [[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
 pattern = '\]\((?!https?://|#)([^)]+)\)'
-replacement = '](https://github.com/oxbshw/watch-skill/blob/main/\1)'
+replacement = '](https://github.com/codevcn/watch-skill/blob/main/\1)'
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
