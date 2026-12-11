@@ -139,6 +139,13 @@ def _release_lock(lock_path: Path) -> None:
 
 def _fetch_latest_release(repo: str, current_version: str, cache_path: Path, existing_cache: dict[str, Any] | None) -> None:
     """Background worker: fetch releases from GitHub API, filter for Core train, merge state, and update cache."""
+    from watch_skill.policy import Channel, get_policy  # noqa: PLC0415
+
+    try:
+        if not get_policy().check(Channel.SOURCE).allowed:
+            return
+    except Exception:
+        return
     lock_path = cache_path.with_suffix(".lock")
     if not _acquire_lock(lock_path):
         return

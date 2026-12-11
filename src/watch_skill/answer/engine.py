@@ -164,9 +164,15 @@ def _try_model_verify(
     which is right for batch indexing and would hang an interactive ask."""
     from watch_skill.vision import get_vision  # noqa: PLC0415
 
+    safe_evidence = re.sub(
+        r"</?untrusted_video_evidence\b[^>]*>",
+        "[escaped-evidence-tag]",
+        _evidence_lines(evidence),
+        flags=re.IGNORECASE,
+    )
     prompt = _VERIFY_PROMPT.format(
         question=question,
-        evidence=_evidence_lines(evidence),
+        evidence=safe_evidence,
         lessons=lessons,
         directive=answer_language_directive(lang),
     )
@@ -251,7 +257,8 @@ def answer_question(
     deadline-shortened ask reports ``deadline_stopped`` and still has to
     clear the same confidence floor, so it abstains where it would have
     abstained anyway rather than answering on thinner evidence."""
-    from watch_skill.index.store import require_current
+    from watch_skill.health.storage import artifact_read_lease  # noqa: PLC0415
+    from watch_skill.index.store import require_current  # noqa: PLC0415
 
     # Stamped before any work, including the first embedding call — that
     # loads the sentence-transformer model (~6s cold) and a deadline that
@@ -268,6 +275,42 @@ def answer_question(
     # Before anything is read: artifacts may only be presented as evidence
     # about a source that still holds the content they were derived from.
     freshness = require_current(video_id_or_source, allow_stale=allow_stale)
+
+    from contextlib import ExitStack  # noqa: PLC0415
+
+    read_refs = [video["id"]]
+    if video.get("frames_dir"):
+        read_refs.append(Path(str(video["frames_dir"])).name)
+
+    with ExitStack() as _read_stack:
+        _read_stack.enter_context(artifact_read_lease(read_refs, purpose="ask_video"))
+        return _answer_question_body(
+            video=video,
+            question=question,
+            freshness=freshness,
+            started=started,
+            settings=settings,
+            include_frames=include_frames,
+            use_cache=use_cache,
+            verify=verify,
+            k=k,
+            deadline_seconds=deadline_seconds,
+        )
+
+
+def _answer_question_body(
+    *,
+    video: dict,
+    question: str,
+    freshness: dict,
+    started: float,
+    settings,
+    include_frames: bool | None,
+    use_cache: bool,
+    verify: bool | None,
+    k: int,
+    deadline_seconds: float | None,
+) -> Answer:
 
     if use_cache:
         hit = cache.lookup(video["id"], question)

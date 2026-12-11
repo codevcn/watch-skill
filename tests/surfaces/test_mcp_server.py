@@ -417,3 +417,113 @@ def test_frame_images_limit_one_max_frames_parity_and_direct_idle_unload(
     assert mcp_server._sweep_idle_caches(0.0) >= 2
     assert emb_released and ocr_released
 
+
+def test_r2_real_model_idle_unload_and_reload_lifecycle(tmp_path: Path) -> None:
+    """Load real RapidOCR + FastEmbed in an isolated child process, sweep idle caches, and reload cleanly."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    from PIL import Image, ImageDraw
+
+    data_dir = tmp_path / "idle_data"
+    # Reuse locally cached ONNX models when available so offline runs still exercise real weights.
+    host_models = Path.home() / ".watch-skill" / "models"
+    if host_models.is_dir():
+        import shutil  # noqa: PLC0415
+
+        shutil.copytree(host_models, data_dir / "models", dirs_exist_ok=True)
+
+    img_path = tmp_path / "idle_sample.png"
+    im = Image.new("RGB", (320, 120), (255, 255, 255))
+    draw = ImageDraw.Draw(im)
+    draw.text((20, 40), "IDLE TEST 2026", fill=(0, 0, 0))
+    im.save(img_path)
+
+    script = f"""
+import ctypes, gc, json, pathlib, sys
+from ctypes import wintypes
+from watch_skill import config
+from watch_skill.index import embeddings
+from watch_skill.perceive import ocr
+from watch_skill.surfaces.mcp import server as mcp_server
+
+def _rss_mb() -> float:
+    if sys.platform == "win32":
+        class PMC(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(PMC), wintypes.DWORD]
+        k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+        pmc = PMC()
+        pmc.cb = ctypes.sizeof(PMC)
+        k32.K32GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb)
+        return round(pmc.WorkingSetSize / (1024 * 1024), 2)
+    import resource
+    return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 2)
+
+config.reset_settings()
+rss_before = _rss_mb()
+emb_avail = embeddings.embed_texts(["hello watch skill"])
+blocks1 = ocr.ocr_frame(pathlib.Path({str(img_path)!r}))
+loaded_ocr = len(ocr._engines)
+loaded_emb = len(embeddings._models)
+rss_loaded = _rss_mb()
+
+swept = mcp_server._sweep_idle_caches(0.0)
+gc.collect()
+after_ocr = len(ocr._engines)
+after_emb = len(embeddings._models)
+rss_after_sweep = _rss_mb()
+
+# Reload cleanly for next query after idle unload
+emb_reload = embeddings.embed_texts(["second query after sweep"])
+blocks2 = ocr.ocr_frame(pathlib.Path({str(img_path)!r}))
+
+print(json.dumps({{
+    "rss_before_mb": rss_before,
+    "rss_loaded_mb": rss_loaded,
+    "rss_after_sweep_mb": rss_after_sweep,
+    "emb_loaded": loaded_emb,
+    "ocr_loaded": loaded_ocr,
+    "swept": swept,
+    "after_ocr": after_ocr,
+    "after_emb": after_emb,
+    "reloaded_ocr": len(ocr._engines),
+    "reloaded_emb": len(embeddings._models),
+    "ocr_text_1": [b.text for b in blocks1],
+    "ocr_text_2": [b.text for b in blocks2],
+    "emb_dim_1": len(emb_avail[0]) if emb_avail else 0,
+    "emb_dim_2": len(emb_reload[0]) if emb_reload else 0,
+}}))
+"""
+    env = os.environ.copy()
+    env["WATCHSKILL_DATA_DIR"] = str(data_dir)
+    if host_models.is_dir():
+        env["WATCHSKILL_OFFLINE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env, capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert proc.returncode == 0, f"child exited {proc.returncode}: {proc.stderr}"
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload["ocr_loaded"] >= 1
+    assert payload["swept"] >= 1
+    assert payload["after_ocr"] == 0
+    assert payload["after_emb"] == 0
+    assert payload["reloaded_ocr"] >= 1
+    assert payload["rss_loaded_mb"] >= payload["rss_before_mb"]
+    assert any("IDLE" in t or "2026" in t for t in payload["ocr_text_2"])
+    if payload["emb_loaded"] >= 1:
+        assert payload["emb_dim_1"] == 384
+        assert payload["emb_dim_2"] == 384
+        assert payload["reloaded_emb"] >= 1
+

@@ -50,6 +50,9 @@ def diarize_audio(audio_path: Path, hf_token: str | None = None) -> list[Speaker
             code="transcribe.diarization_no_token",
             fix="set WATCHSKILL_HUGGINGFACE_TOKEN (accept the pyannote model terms on hf.co first)",
         )
+    from watch_skill.policy import Channel, guard_egress  # noqa: PLC0415
+
+    guard_egress(Channel.SOURCE)
     try:
         # pyannote.audio 4.x renamed use_auth_token= to token=
         pipeline = Pipeline.from_pretrained(_PIPELINE_MODEL, token=token)

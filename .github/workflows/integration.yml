@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
     inputs:
       skip_stages:
-        description: "Comma list for golden_path --skip (e.g. tiktok,loop)"
-        default: "loop"
+        description: "Comma list for golden_path --skip (e.g. tiktok)"
+        default: ""
 
 # Least privilege, stated rather than inherited. The repository default is
 # read today, so this changes nothing now -- it is what keeps a future

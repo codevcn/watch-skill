@@ -1,5 +1,5 @@
 # Watch Skill one-command installer for Windows.
-#   powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/oxbshw/watch-skill/main/scripts/install.ps1 | iex"
+#   powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/codevcn/watch-skill/main/scripts/install.ps1 | iex"
 # Installs uv (and thereby Python) if missing, clones/updates Watch Skill,
 # syncs dependencies, runs the self-healing doctor, and offers to register
 # the MCP server in every AI agent found on the machine.
@@ -14,7 +14,7 @@
 #   WATCHSKILL_INSTALL_REF      git ref to check out after cloning
 
 $ErrorActionPreference = 'Stop'
-$repo = 'https://github.com/oxbshw/watch-skill'
+$repo = 'https://github.com/codevcn/watch-skill'
 $installDir = if ($env:WATCHSKILL_HOME) { $env:WATCHSKILL_HOME } else { Join-Path $env:USERPROFILE 'watch-skill' }
 $extras = if ($env:WATCHSKILL_EXTRAS) { $env:WATCHSKILL_EXTRAS } else { 'standard' }
 

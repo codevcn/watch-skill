@@ -16,8 +16,8 @@ def probe(video_path: Path) -> VideoMetadata:
     ffprobe = require_binary("ffprobe")
     result = subprocess.run(
         [
-            str(ffprobe), "-v", "quiet", "-print_format", "json",
-            "-show_format", "-show_streams", str(video_path.resolve()),
+            str(ffprobe), "-v", "quiet", "-protocol_whitelist", "file,pipe",
+            "-print_format", "json", "-show_format", "-show_streams", str(video_path.resolve()),
         ],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
         stdin=subprocess.DEVNULL,
@@ -88,6 +88,7 @@ def extract_frame_at(
     dest.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y",
+        "-protocol_whitelist", "file,pipe",
         "-ss", f"{max(0.0, timestamp_seconds):.3f}",
         "-i", str(video_path.resolve()),
         "-frames:v", "1",

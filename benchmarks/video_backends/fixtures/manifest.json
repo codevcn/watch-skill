@@ -18,10 +18,10 @@
         "video_codec": "h264",
         "has_audio": false,
         "audio_codec": null,
-        "size_bytes": 409149
+        "size_bytes": 409165
       },
-      "sha256": "d54a0498b25ef5aef09c0b23219897a738c7c4f2cb0b0cf7175bb05a3205f677",
-      "md5": "91cd2543f36e0c8a54b4e8aaa87120a0",
+      "sha256": "92b3b965dbec93e334e7120597d652237b52c2ad15d751bc36bba8df887cbeb1",
+      "md5": "befe318d6a3a4a91f8295961715a75a9",
       "identity_band": {
         "top": 0.03,
         "bottom": 0.13,
@@ -1617,17 +1617,17 @@
       "kind": "speech",
       "fps": 50,
       "media": {
-        "duration_seconds": 15.167,
+        "duration_seconds": 15.166,
         "width": 640,
         "height": 360,
         "nb_frames": 758,
         "video_codec": "h264",
         "has_audio": true,
         "audio_codec": "aac",
-        "size_bytes": 281856
+        "size_bytes": 285386
       },
-      "sha256": "dd68332d643c88b3fec84fd5d1b1eb16f2efc2fabd8987c37a1f3b8d273b800d",
-      "md5": "1302d3dd53c264598bd92548625ae952",
+      "sha256": "d8199f8933887866657b1a0e4294388812b3df141efd6a070d2b5e8d2798434b",
+      "md5": "3c4462237d2053230ea3e3a9e6de7735",
       "voice": "system TTS (Windows)",
       "language": "en",
       "note": "Synthesized locally and rights-clear. A clean synthetic voice is an easier recognition problem than a real recording; any WER measured here must be reported as such.",

@@ -38,6 +38,7 @@ def extract_audio(
         window += ["-to", f"{end_seconds:.3f}"]
     cmd = [
         str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y",
+        "-protocol_whitelist", "file,pipe",
         *window,
         "-i", str(video_path.resolve()),
         "-vn", "-acodec", "libmp3lame", "-ar", "16000", "-ac", "1", "-b:a", "64k",
@@ -62,8 +63,8 @@ def audio_duration(audio_path: Path) -> float:
     ffprobe = require_binary("ffprobe")
     result = subprocess.run(
         [
-            str(ffprobe), "-v", "quiet", "-print_format", "json", "-show_format",
-            str(audio_path.resolve()),
+            str(ffprobe), "-v", "quiet", "-protocol_whitelist", "file,pipe",
+            "-print_format", "json", "-show_format", str(audio_path.resolve()),
         ],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
@@ -113,6 +114,7 @@ def split_audio(
         out_path = work_dir / f"chunk_{index:03d}.mp3"
         cmd = [
             str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y",
+            "-protocol_whitelist", "file,pipe",
             "-ss", f"{offset:.3f}", "-i", str(full_audio.resolve()),
             "-t", f"{duration:.3f}", "-c", "copy", str(out_path.resolve()),
         ]

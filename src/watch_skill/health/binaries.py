@@ -81,6 +81,9 @@ def _download_file(url: str, dest: Path, timeout: float = 600.0) -> Path:
     """Stream ``url`` to ``dest`` (atomic: temp file then rename)."""
     import httpx  # lazy: keeps `watch-skill --help` under the cold-start budget
 
+    from watch_skill.policy import Channel, guard_egress  # noqa: PLC0415
+
+    guard_egress(Channel.SOURCE)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     try:

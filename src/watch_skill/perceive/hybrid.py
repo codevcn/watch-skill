@@ -296,6 +296,8 @@ def _extract_sparse_one(
             "-loglevel",
             "info",
             "-copyts",
+            "-protocol_whitelist",
+            "file,pipe",
             "-ss",
             f"{target_rel:.6f}",
             "-i",
@@ -320,6 +322,8 @@ def _extract_sparse_one(
             "-loglevel",
             "info",
             "-copyts",
+            "-protocol_whitelist",
+            "file,pipe",
             "-i",
             str(video_path.resolve()),
             "-to",
@@ -482,7 +486,7 @@ def _extract_cluster(
         vf = f"select='{'+'.join(terms)}',{scale_filter(width)},showinfo"
         pattern = stage_dir / "%06d.jpg"
 
-        cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "info", "-copyts"]
+        cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "info", "-copyts", "-protocol_whitelist", "file,pipe"]
         if pre_seek > 0.0:
             cmd += ["-ss", f"{pre_seek:.6f}"]
         cmd += [

@@ -474,3 +474,13 @@ def test_cli_update_human_mode_emits_progress_and_handoff_details(tmp_path: Path
     assert "Installer started for v1.5.14" in rendered
     assert "install.log" in rendered
     assert "watch-skill --version" in rendered
+
+
+def test_r2_updater_defaults_to_fork_repository_channel() -> None:
+    from watch_skill import update_check
+    from watch_skill.update_engine import releases
+
+    assert update_check.DEFAULT_REPO == "codevcn/watch-skill"
+    assert releases.DEFAULT_REPO == "codevcn/watch-skill"
+    assert "oxbshw" not in update_check.DEFAULT_REPO.lower()
+    assert "oxbshw" not in releases.DEFAULT_REPO.lower()

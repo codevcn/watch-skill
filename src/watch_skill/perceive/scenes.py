@@ -53,7 +53,7 @@ def detect_scenes_ffmpeg(
         return []
 
     ffmpeg = require_binary("ffmpeg")
-    command = [str(ffmpeg), "-hide_banner", "-loglevel", "info"]
+    command = [str(ffmpeg), "-hide_banner", "-loglevel", "info", "-protocol_whitelist", "file,pipe"]
     if lo:
         command += ["-ss", f"{lo:.3f}"]
     command += [

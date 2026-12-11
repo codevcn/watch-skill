@@ -41,14 +41,22 @@ def _read_report(path: Path) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _extract_summary_skipped(report: str) -> int | None:
-    """Return total skip count from pytest's summary banner if present."""
-    summary_lines = re.findall(r"^=+\s+(.+?)\s+=+$", report, flags=re.MULTILINE)
-    for line in reversed(summary_lines):
-        m = re.search(r"\b(\d+)\s+skipped\b", line)
-        if m:
-            return int(m.group(1))
-    return None
+_SUMMARY_LINE_RE = re.compile(
+    r"^(?:=+\s+)?(?P<body>(?:\d+\s+(?:passed|failed|skipped|errors?|xfailed|xpassed|deselected|warnings?)"
+    r"(?:,\s*\d+\s+(?:passed|failed|skipped|errors?|xfailed|xpassed|deselected|warnings?))*)\s+in\s+[0-9.]+s(?:\s+\([^)]+\))?)"
+    r"(?:\s+=+)?$",
+    flags=re.MULTILINE,
+)
+
+
+def _extract_summary_skipped(report: str) -> tuple[bool, int]:
+    """Return ``(has_summary_banner, skipped_count)`` across decorated or bare pytest summaries."""
+    matches = list(_SUMMARY_LINE_RE.finditer(report))
+    if not matches:
+        return False, 0
+    body = matches[-1].group("body")
+    m = re.search(r"\b(\d+)\s+skipped\b", body)
+    return True, (int(m.group(1)) if m else 0)
 
 
 def main(argv: list[str]) -> int:
@@ -56,36 +64,51 @@ def main(argv: list[str]) -> int:
         sys.stderr.write("usage: check_skips.py <pytest -rs report>\n")
         return 2
 
-    report = _read_report(Path(argv[1]))
-    skipped = re.findall(r"^SKIPPED \[\d+\] (.+)$", report, flags=re.MULTILINE)
-    summary_skipped = _extract_summary_skipped(report)
+    report_path = Path(argv[1])
+    if not report_path.is_file():
+        sys.stderr.write(f"missing pytest report: {report_path}\n")
+        return 1
 
-    if summary_skipped is not None and summary_skipped != len(skipped):
+    report = _read_report(report_path)
+    if not report.strip():
+        sys.stderr.write(f"empty pytest report: {report_path}\n")
+        return 1
+
+    has_summary, summary_skipped = _extract_summary_skipped(report)
+    if not has_summary:
+        sys.stderr.write(
+            "missing or unparseable pytest summary line in report; refusing to assume zero skips\n"
+        )
+        return 1
+
+    parsed_entries = re.findall(r"^SKIPPED \[(\d+)\] (.+)$", report, flags=re.MULTILINE)
+    parsed_total = sum(int(count_str) for count_str, _ in parsed_entries)
+
+    if summary_skipped != parsed_total:
         sys.stderr.write(
             f"skip count mismatch: pytest summary reported {summary_skipped} skipped "
-            f"but parsed {len(skipped)} SKIPPED lines (check report encoding or -rs flag)\n"
+            f"but parsed {parsed_total} skipped test(s) from SKIPPED [n] lines "
+            "(check report encoding or -rs flag)\n"
         )
         return 1
 
     unexpected: list[str] = []
-    for line in skipped:
-        if not any(reason in line for reason in ALLOWED):
-            unexpected.append(line.strip())
-
     counted: dict[str, int] = {}
-    for line in skipped:
-        for reason in ALLOWED:
-            if reason in line:
-                counted[reason] = counted.get(reason, 0) + 1
-                break
+    for count_str, line in parsed_entries:
+        n = int(count_str)
+        matched_reason = next((reason for reason in ALLOWED if reason in line), None)
+        if matched_reason is None:
+            unexpected.append(f"[{n}] {line.strip()}")
+        else:
+            counted[matched_reason] = counted.get(matched_reason, 0) + n
 
-    print(f"skips reported: {len(skipped)}")
+    print(f"skips reported: {parsed_total}")
     for reason, count in sorted(counted.items()):
         print(f"  {count:>3}  {reason} -- {ALLOWED[reason]}")
 
     if unexpected:
         print()
-        print(f"{len(unexpected)} skip(s) nobody accounted for:")
+        print(f"{len(unexpected)} skip group(s) nobody accounted for:")
         for line in unexpected:
             print(f"  {line}")
         print()
