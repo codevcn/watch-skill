@@ -311,6 +311,7 @@ def _run_ocr(frames: list[Frame], lang: str | None = None) -> dict[str, Any]:
         "failed_frames": 0,
         "skipped_frames": 0,
         "errors": [],
+        "frame_outcomes": [],
     }
     if not frames:
         return report
@@ -319,19 +320,37 @@ def _run_ocr(frames: list[Frame], lang: str | None = None) -> dict[str, Any]:
     engine_broken = False
     for i, frame in enumerate(frames):
         if engine_broken:
-            report["failed_frames"] += 1
+            report["skipped_frames"] += 1
+            report["frame_outcomes"].append({
+                "index": frame.index,
+                "timestamp_seconds": frame.timestamp_seconds,
+                "outcome": "skipped",
+                "reason": "ocr engine unavailable",
+            })
             continue
         sig = _pixel_digest(frame.path)
         if sig is not None and sig in cache:
             frame.ocr_blocks = [
-                OcrBlock(b.text, b.confidence, b.bbox) for b in cache[sig]
+                OcrBlock(text=b.text, bbox=b.bbox, confidence=b.confidence)
+                for b in cache[sig]
             ]
             report["reused_frames"] += 1
+            report["frame_outcomes"].append({
+                "index": frame.index,
+                "timestamp_seconds": frame.timestamp_seconds,
+                "outcome": "reused",
+            })
             continue
         try:
             blocks = ocr.ocr_frame(frame.path, lang=lang)
             frame.ocr_blocks = blocks
             report["processed_frames"] += 1
+            report["frame_outcomes"].append({
+                "index": frame.index,
+                "timestamp_seconds": frame.timestamp_seconds,
+                "outcome": "processed",
+                "blocks": len(blocks),
+            })
             if sig is not None:
                 cache[sig] = blocks
         except PerceptionError as exc:
@@ -339,16 +358,28 @@ def _run_ocr(frames: list[Frame], lang: str | None = None) -> dict[str, Any]:
             report["failed_frames"] += 1
             if len(report["errors"]) < 3:
                 report["errors"].append(f"frame {i}: {exc.code}")
+            report["frame_outcomes"].append({
+                "index": frame.index,
+                "timestamp_seconds": frame.timestamp_seconds,
+                "outcome": "failed",
+                "error": exc.code,
+            })
             engine_broken = True
         except Exception as exc:  # noqa: BLE001 — one bad frame must not kill the pass
             print(f"[watch-skill] OCR failed on frame {i}: {exc}", file=sys.stderr)
             report["failed_frames"] += 1
             if len(report["errors"]) < 3:
                 report["errors"].append(f"frame {i}: {exc}")
+            report["frame_outcomes"].append({
+                "index": frame.index,
+                "timestamp_seconds": frame.timestamp_seconds,
+                "outcome": "failed",
+                "error": str(exc),
+            })
 
-    if report["failed_frames"] >= len(frames):
+    if (report["processed_frames"] + report["reused_frames"]) == 0:
         report["status"] = "failed"
-    elif report["failed_frames"] > 0:
+    elif report["failed_frames"] > 0 or report["skipped_frames"] > 0:
         report["status"] = "partial"
     return report
 
@@ -393,7 +424,10 @@ def _build_coverage(
     if failed_extract > 0:
         warnings.append(f"{failed_extract} candidate frame(s) failed extraction")
     if ocr_report["status"] in {"partial", "failed"}:
-        warnings.append(f"OCR {ocr_report['status']}: {ocr_report['failed_frames']} frame(s) failed")
+        msg = f"OCR {ocr_report['status']}: {ocr_report['failed_frames']} frame(s) failed"
+        if ocr_report.get("skipped_frames", 0) > 0:
+            msg += f", {ocr_report['skipped_frames']} skipped"
+        warnings.append(msg)
 
     is_sparse = win_span > 0 and (
         len(frames) == 0
@@ -631,6 +665,15 @@ def perceive(
             "failed_frames": 0,
             "skipped_frames": len(frames) if not do_ocr else 0,
             "errors": [],
+            "frame_outcomes": [
+                {
+                    "index": f.index,
+                    "timestamp_seconds": f.timestamp_seconds,
+                    "outcome": "skipped",
+                    "reason": "ocr disabled",
+                }
+                for f in frames
+            ] if not do_ocr else [],
         }
 
     coverage = _build_coverage(

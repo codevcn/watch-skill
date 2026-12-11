@@ -233,7 +233,9 @@ def create_app() -> FastAPI:
         except WatchSkillError as exc:
             raise _http_error(exc) from exc
         payload = result.to_dict()
-        payload["frames"] = _frame_payload(result.frames, req.inline_frames)
+        payload["frames"] = _frame_payload(
+            result.frames[: req.max_frames], min(req.inline_frames, req.max_frames)
+        )
         return payload
 
     @app.get("/v1/videos/{video}/freshness", tags=["video"])

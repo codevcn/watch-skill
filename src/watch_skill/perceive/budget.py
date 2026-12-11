@@ -164,6 +164,19 @@ def parse_watch_times(
     return parsed[0], parsed[1], parse_cue_timestamps(timestamps)
 
 
+def validate_max_frames(max_frames: int) -> int:
+    """Validate response frame cap across CLI, MCP, REST, and retrieval APIs."""
+    from watch_skill.errors import IndexError_
+
+    if max_frames < 1 or max_frames > 12:
+        raise IndexError_(
+            "max_frames must be between 1 and 12.",
+            code="index.invalid_max_frames",
+            fix="pass max_frames between 1 and 12 (e.g. max_frames=6)",
+        )
+    return int(max_frames)
+
+
 def parse_moment_args(timestamp: str, window: float) -> tuple[float, float]:
     """Validate and parse moment center timestamp and window across CLI/MCP/REST."""
     from watch_skill.errors import IndexError_

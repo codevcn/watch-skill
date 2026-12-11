@@ -363,8 +363,10 @@ def ask(
     """Ask an already-indexed video a question (self-healing answer engine)."""
     from watch_skill.answer import answer_question
     from watch_skill.errors import WatchSkillError
+    from watch_skill.perceive.budget import validate_max_frames
 
     try:
+        valid_cap = validate_max_frames(max_frames)
         answer = answer_question(
             video, question,
             include_frames=True if frames else None,
@@ -394,7 +396,7 @@ def ask(
             emit_json,
         )
 
-        frame_paths = clean_frame_paths(answer.frames)
+        frame_paths = clean_frame_paths(answer.frames[:valid_cap])
         evidence = []
         if hasattr(answer, "evidence") and answer.evidence:
             for ev in answer.evidence:
@@ -436,7 +438,7 @@ def ask(
     print(f"\n({' | '.join(flags)})")
     if answer.frames:
         print("Frames:")
-        for path in answer.frames[:max_frames]:
+        for path in answer.frames[:valid_cap]:
             print(f"- `{path}`")
     print(f"~{answer.tokens_saved_estimate} tokens saved vs raw-frame injection")
 
@@ -446,12 +448,13 @@ def moment_cmd(
     video: str = typer.Argument(..., help="video_id or original source URL/path."),
     timestamp: str = typer.Argument(..., help="Timestamp (SS, MM:SS, or HH:MM:SS)."),
     window: float = typer.Option(10.0, "--window", help="Time window in seconds around the moment."),
+    max_frames: int = typer.Option(6, "--max-frames", help="Frame cap (1-12)."),
     json_output: bool = typer.Option(False, "--json", help="Output as JSON for AI agents."),
 ) -> None:
     """Dense frames + transcript + OCR around one moment."""
     from watch_skill.errors import WatchSkillError
     from watch_skill.index import get_moment as moment
-    from watch_skill.perceive.budget import format_time, parse_moment_args
+    from watch_skill.perceive.budget import format_time, parse_moment_args, validate_max_frames
     from watch_skill.surfaces.cli.envelope import (
         OutputEnvelope,
         clean_frame_paths,
@@ -460,8 +463,9 @@ def moment_cmd(
     )
 
     try:
+        valid_cap = validate_max_frames(max_frames)
         ts, valid_window = parse_moment_args(timestamp, window)
-        ctx = moment(video, ts, window=valid_window)
+        ctx = moment(video, ts, window=valid_window, max_frames=valid_cap)
     except WatchSkillError as exc:
         if json_output:
             emit_json_error(

@@ -483,3 +483,48 @@ def test_mid_ffmpeg_popen_cancellation_kills_process_and_fails_cleanly(tmp_path:
 
     assert terminated is True
     assert excinfo.value.code == "perceive.cancelled"
+
+
+def test_ocr_reuse_preserves_fields_and_tracks_skipped_vs_failed_outcomes(tmp_path: Path, monkeypatch) -> None:
+    call_idx = 0
+
+    def stub_ocr(path: Path, min_confidence: float = 0.5, lang: str | None = None):
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return [OcrBlock(text="HUD OK", bbox=(1.0, 2.0, 30.0, 40.0), confidence=0.88)]
+        raise PerceptionError("ocr backend missing", code="perceive.ocr_unavailable", fix="install onnxruntime")
+
+    monkeypatch.setattr(perceive_engine.ocr, "ocr_frame", stub_ocr)
+    f0 = tmp_path / "f0.jpg"
+    f1 = tmp_path / "f1.jpg"
+    f2 = tmp_path / "f2.jpg"
+    f3 = tmp_path / "f3.jpg"
+    Image.new("RGB", (48, 48), (15, 25, 35)).save(f0, quality=100, subsampling=0)
+    shutil.copy2(f0, f1)  # identical pixel digest -> reused
+    Image.new("RGB", (48, 48), (120, 40, 20)).save(f2, quality=100, subsampling=0)
+    Image.new("RGB", (48, 48), (20, 120, 40)).save(f3, quality=100, subsampling=0)
+
+    frames = [
+        perceive_engine.Frame(index=i, timestamp_seconds=float(i), path=p, scene_id=0, phash="0", reason="cue")
+        for i, p in enumerate((f0, f1, f2, f3))
+    ]
+    report = perceive_engine._run_ocr(frames)
+    assert frames[1].ocr_blocks[0].bbox == (1.0, 2.0, 30.0, 40.0)
+    assert frames[1].ocr_blocks[0].confidence == pytest.approx(0.88)
+    assert report["processed_frames"] == 1
+    assert report["reused_frames"] == 1
+    assert report["failed_frames"] == 1
+    assert report["skipped_frames"] == 1
+    assert report["status"] == "partial"
+    assert [o["outcome"] for o in report["frame_outcomes"]] == ["processed", "reused", "failed", "skipped"]
+
+    # If frame 0 fails fatally with PerceptionError, remaining frames are skipped and status is 'failed'.
+    def fatal_ocr(path: Path, min_confidence: float = 0.5, lang: str | None = None):
+        raise PerceptionError("ocr backend missing", code="perceive.ocr_unavailable", fix="install onnxruntime")
+
+    monkeypatch.setattr(perceive_engine.ocr, "ocr_frame", fatal_ocr)
+    report_fail = perceive_engine._run_ocr(frames[:3])
+    assert report_fail["failed_frames"] == 1
+    assert report_fail["skipped_frames"] == 2
+    assert report_fail["status"] == "failed"

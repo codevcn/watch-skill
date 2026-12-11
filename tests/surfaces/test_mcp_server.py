@@ -357,3 +357,63 @@ def test_new_v2_video_tools_end_to_end(sample_video: Path, tmp_path: Path, monke
     assert comparison["video_ids"] == [vid1, vid2]
     assert comparison["report"]
 
+
+def test_frame_images_limit_one_max_frames_parity_and_direct_idle_unload(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from PIL import Image as PILImage
+
+    from watch_skill.surfaces.mcp import server as mcp_server
+
+    imgs: list[str] = []
+    for i in range(3):
+        p = tmp_path / f"img_{i}.jpg"
+        PILImage.new("RGB", (32, 32), (i * 40, 10, 10)).save(p)
+        imgs.append(str(p))
+
+    single = mcp_server._frame_images(imgs, cap=1)
+    assert len(single) == 1
+    assert Path(single[0].path) == Path(imgs[0])
+    assert mcp_server._frame_images(imgs, cap=0) == []
+
+    bad_ask_low = _unwrap_error(_call("ask_video", video="vid-1", question="q", max_frames=0))
+    assert bad_ask_low["error"] == "index.invalid_max_frames"
+    bad_ask_high = _unwrap_error(_call("ask_video", video="vid-1", question="q", max_frames=13))
+    assert bad_ask_high["error"] == "index.invalid_max_frames"
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "watch_skill.index.get_moment",
+        lambda video, ts, window=10.0, max_frames=6: SimpleNamespace(
+            video_id=video,
+            timestamp=ts,
+            window=window,
+            segments=[],
+            ocr=[],
+            frames=[{"frame_path": p, "timestamp": float(i)} for i, p in enumerate(imgs)],
+        ),
+    )
+    moment_one = _call("get_moment", video="vid-1", timestamp="1.0", max_frames=1)
+    assert len([c for c in moment_one.content if getattr(c, "type", "") == "image"]) == 1
+
+    # Direct server idle reaper sweep releases cached models without live.db.
+    from watch_skill.index import embeddings
+    from watch_skill.perceive import ocr
+
+    emb_released = False
+    ocr_released = False
+
+    def _fake_emb_release(idle: float) -> int:
+        nonlocal emb_released
+        emb_released = True
+        return 1
+    def _fake_ocr_release(idle: float) -> int:
+        nonlocal ocr_released
+        ocr_released = True
+        return 1
+    monkeypatch.setattr(embeddings, "release_models_if_idle", _fake_emb_release)
+    monkeypatch.setattr(ocr, "release_engines_if_idle", _fake_ocr_release)
+    assert mcp_server._sweep_idle_caches(0.0) >= 2
+    assert emb_released and ocr_released
+

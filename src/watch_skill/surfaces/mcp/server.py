@@ -52,10 +52,15 @@ def _error_payload(exc: WatchSkillError) -> str:
 
 def _frame_images(frame_paths: list[str], cap: int | None = None) -> list[Image]:
     limit = cap if cap is not None else get_settings().response_frame_cap
+    if limit <= 0:
+        return []
     paths = [Path(p) for p in frame_paths if Path(p).is_file()]
     if len(paths) > limit:  # even-sample, first + last kept
-        idx = [round(i * (len(paths) - 1) / (limit - 1)) for i in range(limit)]
-        paths = [paths[i] for i in dict.fromkeys(idx)]
+        if limit == 1:
+            paths = [paths[0]]
+        else:
+            idx = [round(i * (len(paths) - 1) / (limit - 1)) for i in range(limit)]
+            paths = [paths[i] for i in dict.fromkeys(idx)]
     return [Image(path=p) for p in paths]
 
 
@@ -273,8 +278,10 @@ def ask_video(
     the engine could not verify and you should look yourself. Accepts a
     video_id or the original source URL/path. Works across sessions."""
     from watch_skill.answer import answer_question
+    from watch_skill.perceive.budget import validate_max_frames
 
     try:
+        valid_cap = validate_max_frames(max_frames)
         answer = answer_question(
             video, question, include_frames=include_frames, verify=verify
         )
@@ -300,7 +307,7 @@ def ask_video(
     ]
     if answer.frames:
         lines.insert(-1, "Evidence frames attached (look for yourself).")
-        return ["\n".join(lines), *_frame_images(answer.frames, cap=max_frames)]
+        return ["\n".join(lines), *_frame_images(answer.frames, cap=valid_cap)]
     return ["\n".join(lines)]
 
 
@@ -367,23 +374,13 @@ def get_moment(
     within `window` seconds (0.5-120.0) around `timestamp` (SS, MM:SS, or
     HH:MM:SS), capped at `max_frames` (1-12). For a broad question about the
     whole video, use ask_video instead."""
-    from watch_skill.errors import IndexError_
     from watch_skill.index import get_moment as moment
-
-    if max_frames < 1 or max_frames > 12:
-        return [
-            _error_payload(
-                IndexError_(
-                    "max_frames must be between 1 and 12.",
-                    code="index.invalid_max_frames",
-                    fix="pass max_frames between 1 and 12 (e.g. max_frames=6)",
-                )
-            )
-        ]
+    from watch_skill.perceive.budget import validate_max_frames
 
     try:
+        valid_cap = validate_max_frames(max_frames)
         ts, valid_window = parse_moment_args(timestamp, window)
-        ctx = moment(video, ts, window=valid_window, max_frames=max_frames)
+        ctx = moment(video, ts, window=valid_window, max_frames=valid_cap)
     except WatchSkillError as exc:
         return [_error_payload(exc)]
     lines = [f"# Moment {format_time(ctx.timestamp)} ±{ctx.window / 2:.0f}s of {ctx.video_id}", ""]
@@ -395,7 +392,7 @@ def get_moment(
         lines += [f"- [{format_time(o['timestamp'])}] {o['text']}" for o in ctx.ocr]
     lines.append("Frames:")
     lines += [f"- t={format_time(f['timestamp'])}: `{f['frame_path']}`" for f in ctx.frames]
-    return ["\n".join(lines), *_frame_images([f["frame_path"] for f in ctx.frames], cap=max_frames)]
+    return ["\n".join(lines), *_frame_images([f["frame_path"] for f in ctx.frames], cap=valid_cap)]
 
 
 @mcp.tool

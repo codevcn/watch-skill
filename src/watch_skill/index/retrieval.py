@@ -411,6 +411,9 @@ def get_moment(
 ) -> MomentContext:
     """Dense context around one moment: nearby frames, transcript, OCR."""
     from watch_skill.index.store import require_current
+    from watch_skill.perceive.budget import validate_max_frames
+
+    validate_max_frames(max_frames)
 
     video = get_video(video_id_or_source)
     if video is None:
