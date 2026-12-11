@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -544,3 +546,157 @@ def test_ocr_reuse_preserves_fields_and_tracks_skipped_vs_failed_outcomes(tmp_pa
     assert report_fail["failed_frames"] == 1
     assert report_fail["skipped_frames"] == 2
     assert report_fail["status"] == "failed"
+
+
+def test_r2_exhaustive_false_on_9_of_10_cfr_and_vfr_and_subms_precision(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(tmp_path / "data"))
+    config.reset_settings()
+
+    # 1. 10 FPS 1.0s CFR clip with 9/10 frames sampled (misses 1 frame) -> must NOT be exhaustive!
+    cfr = tmp_path / "cfr10_1s.mp4"
+    _make_static_clip(cfr, duration=1.0, fps=10)
+    nine_of_ten = [i * 0.1 for i in range(9)]
+    res_cfr = perceive_engine.perceive(
+        cfr,
+        tmp_path / "cfr9_out",
+        max_frames=10,
+        explicit_timestamps=nine_of_ten,
+        run_ocr=False,
+    )
+    assert res_cfr.coverage is not None
+    assert res_cfr.coverage["exhaustive"] is False
+
+    # 2. VFR clip (variable timestamps merged into mp4) -> must NOT be exhaustive!
+    seg1 = tmp_path / "vfr_seg1.mp4"
+    seg2 = tmp_path / "vfr_seg2.mp4"
+    vfr = tmp_path / "vfr.mp4"
+    subprocess.run(
+        [_ffmpeg(), "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=2:duration=1",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(seg1)],
+        check=True,
+    )
+    subprocess.run(
+        [_ffmpeg(), "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=20:duration=1",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(seg2)],
+        check=True,
+    )
+    subprocess.run(
+        [_ffmpeg(), "-y", "-loglevel", "error", "-i", str(seg1), "-i", str(seg2),
+         "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]",
+         "-fps_mode", "vfr", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vfr)],
+        check=True,
+    )
+    res_vfr = perceive_engine.perceive(
+        vfr, tmp_path / "vfr_out", max_frames=20, explicit_timestamps=[0.0, 0.5, 1.0, 1.5, 1.9], run_ocr=False
+    )
+    assert res_vfr.coverage is not None
+    assert res_vfr.coverage["exhaustive"] is False
+
+    # 3. Sub-millisecond explicit timestamps (1.00011 vs 1.00014) preserved 1-to-1 without round(..., 4) collapse!
+    cands = perceive_engine._dedup_candidates([(1.00011, 0, "cue", True), (1.00014, 0, "cue", True)])
+    assert [c[0] for c in cands] == [1.00011, 1.00014]
+
+    # 4. Window end exceeding actual video duration rejected cleanly (including end-only).
+    with pytest.raises(PerceptionError) as bad_end:
+        perceive_engine.perceive(cfr, tmp_path / "bad_end", end_seconds=5.0, run_ocr=False)
+    assert bad_end.value.code == "perceive.bad_window"
+
+
+def test_r2_ffprobe_ground_truth_pts_cfr_vfr_bframe_and_nonzero_ts(tmp_path: Path) -> None:
+    ffprobe_exe = str(Path(_ffmpeg()).with_name("ffprobe.exe" if Path(_ffmpeg()).suffix == ".exe" else "ffprobe"))
+
+    def _probe_pts(media_path: Path) -> tuple[float, list[float]]:
+        fmt_out = subprocess.check_output(
+            [ffprobe_exe, "-v", "error", "-show_entries", "format=start_time", "-of", "json", str(media_path)],
+            text=True,
+        )
+        start_time = float(json.loads(fmt_out).get("format", {}).get("start_time") or 0.0)
+        fr_out = subprocess.check_output(
+            [ffprobe_exe, "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "frame=best_effort_timestamp_time,pkt_pts_time", "-of", "json", str(media_path)],
+            text=True,
+        )
+        pts = [
+            float(f.get("best_effort_timestamp_time") or f.get("pkt_pts_time"))
+            for f in json.loads(fr_out).get("frames", [])
+            if (f.get("best_effort_timestamp_time") or f.get("pkt_pts_time")) is not None
+        ]
+        return start_time, pts
+
+    cfr = tmp_path / "gt_cfr.mp4"
+    bframe = tmp_path / "gt_bframe.mp4"
+    nz_ts = tmp_path / "gt_nonzero.ts"
+    subprocess.run(
+        [_ffmpeg(), "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=2",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(cfr)], check=True
+    )
+    subprocess.run(
+        [_ffmpeg(), "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15:duration=3",
+         "-c:v", "libx264", "-bf", "3", "-b_strategy", "1", "-pix_fmt", "yuv420p", str(bframe)], check=True
+    )
+    subprocess.run(
+        [_ffmpeg(), "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=2",
+         "-output_ts_offset", "12.5", "-c:v", "mpeg2video", str(nz_ts)], check=True
+    )
+
+    for label, clip, reqs in (
+        ("cfr", cfr, [0.2, 1.0, 1.8]),
+        ("bframe", bframe, [0.4, 1.4, 2.6]),
+        ("nz_ts", nz_ts, [0.3, 1.0, 1.7]),
+    ):
+        meta = media.probe(clip)
+        start_t, gt_pts = _probe_pts(clip)
+        rel_gt = [round(p - start_t, 6) for p in gt_pts]
+        res = media.extract_frames_at(
+            clip, reqs, tmp_path / f"gt_{label}",
+            start_time_seconds=meta.start_time_seconds, duration_seconds=meta.duration_seconds,
+        )
+        assert len(res) == len(reqs)
+        assert all(f.ok and f.path and f.path.is_file() for f in res)
+        for f in res:
+            nearest_gt = min(rel_gt, key=lambda g: abs(g - f.actual_seconds))
+            assert abs(nearest_gt - f.actual_seconds) <= 0.002, (label, f.requested_seconds, f.actual_seconds, nearest_gt)
+
+
+def test_r2_real_ffmpeg_popen_cancellation_terminates_os_pid(tmp_path: Path, monkeypatch) -> None:
+    # Build a synthetic input with slow CPU filter expression so a real ffmpeg OS process runs long enough to cancel.
+    clip = tmp_path / "real_cancel.mp4"
+    _make_static_clip(clip, duration=4.0, fps=30)
+    ev = threading.Event()
+    spawned_pids: list[int] = []
+    real_popen = hybrid.subprocess.Popen
+
+    def spy_popen(cmd, *args, **kwargs):
+        proc = real_popen(cmd, *args, **kwargs)
+        spawned_pids.append(proc.pid)
+        return proc
+
+    monkeypatch.setattr(hybrid.subprocess, "Popen", spy_popen)
+
+    def _trigger() -> None:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not spawned_pids:
+            threading.Event().wait(0.02)
+        if spawned_pids:
+            threading.Event().wait(0.05)
+            ev.set()
+
+    t = threading.Thread(target=_trigger, daemon=True)
+    t.start()
+    try:
+        # Request dense points to keep real ffmpeg busy briefly while cancellation fires.
+        targets = [round(0.05 + i * 0.03, 2) for i in range(90)]
+        out = media.extract_frames_at(
+            clip, targets, tmp_path / "real_cancel_out",
+            duration_seconds=4.0, cancel_event=ev, max_concurrent=1,
+        )
+    finally:
+        t.join(timeout=5.0)
+
+    assert spawned_pids, "expected real ffmpeg child process to spawn"
+    assert any((not item.ok) and ("cancel" in (item.error or "").lower()) for item in out)
+    # Verify no stage_* directory left behind after termination
+    stage_leftovers = list((tmp_path / "real_cancel_out").glob("stage_*"))
+    assert stage_leftovers == []

@@ -173,6 +173,8 @@ def dense_resample(
         try:
             from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
 
+            dur = float(video.get("duration_seconds") or 0.0)
+            esc_end = min(dur, center + half) if dur > 0.0 else (center + half)
             with reserve_storage(
                 estimated_bytes=0,
                 purpose="answer_escalation",
@@ -181,7 +183,7 @@ def dense_resample(
                 perception = perceive(
                     acq.video_path, work,
                     start_seconds=max(0.0, center - half),
-                    end_seconds=center + half,
+                    end_seconds=esc_end,
                     max_frames=frame_budget,
                     frame_width=resolution,
                     # An explicit OCR opt-out also applies to escalation. Do not

@@ -418,6 +418,75 @@ MIGRATIONS: list[Migration] = [
     """
     ALTER TABLE videos ADD COLUMN index_generation INTEGER NOT NULL DEFAULT 1;
     """,
+    # v13 — database triggers so ANY insert/update/delete on evidence tables
+    # or video metadata advances videos.index_generation automatically.
+    """
+    CREATE TRIGGER trg_videos_au_gen
+    AFTER UPDATE OF title, uploader, duration_seconds, width, height, fps, codec,
+                    coverage_json, transcript_source, frames_dir, asset_id,
+                    revision_id, content_digest, superseded_at, last_analyzed_at
+    ON videos
+    WHEN NEW.index_generation = OLD.index_generation
+    BEGIN
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1
+        WHERE id = NEW.id;
+    END;
+
+    CREATE TRIGGER trg_segments_ai_gen AFTER INSERT ON segments BEGIN
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE id = NEW.video_id;
+    END;
+    CREATE TRIGGER trg_segments_au_gen AFTER UPDATE ON segments BEGIN
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE id = NEW.video_id;
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE OLD.video_id != NEW.video_id AND id = OLD.video_id;
+    END;
+    CREATE TRIGGER trg_segments_ad_gen AFTER DELETE ON segments BEGIN
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE id = OLD.video_id;
+    END;
+
+    CREATE TRIGGER trg_scenes_ai_gen AFTER INSERT ON scenes BEGIN
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE id = NEW.video_id;
+    END;
+    CREATE TRIGGER trg_scenes_au_gen AFTER UPDATE ON scenes BEGIN
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE id = NEW.video_id;
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE OLD.video_id != NEW.video_id AND id = OLD.video_id;
+    END;
+    CREATE TRIGGER trg_scenes_ad_gen AFTER DELETE ON scenes BEGIN
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE id = OLD.video_id;
+    END;
+
+    CREATE TRIGGER trg_ocr_ai_gen AFTER INSERT ON ocr_blocks BEGIN
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE id = NEW.video_id;
+    END;
+    CREATE TRIGGER trg_ocr_au_gen AFTER UPDATE ON ocr_blocks BEGIN
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE id = NEW.video_id;
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE OLD.video_id != NEW.video_id AND id = OLD.video_id;
+    END;
+    CREATE TRIGGER trg_ocr_ad_gen AFTER DELETE ON ocr_blocks BEGIN
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE id = OLD.video_id;
+    END;
+
+    CREATE TRIGGER trg_notes_ai_gen AFTER INSERT ON notes BEGIN
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE id = NEW.video_id;
+    END;
+    CREATE TRIGGER trg_notes_au_gen AFTER UPDATE ON notes BEGIN
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE id = NEW.video_id;
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE OLD.video_id != NEW.video_id AND id = OLD.video_id;
+    END;
+    CREATE TRIGGER trg_notes_ad_gen AFTER DELETE ON notes BEGIN
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE id = OLD.video_id;
+    END;
+
+    CREATE TRIGGER trg_embeddings_ai_gen AFTER INSERT ON embeddings BEGIN
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE id = NEW.video_id;
+    END;
+    CREATE TRIGGER trg_embeddings_au_gen AFTER UPDATE ON embeddings BEGIN
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE id = NEW.video_id;
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE OLD.video_id != NEW.video_id AND id = OLD.video_id;
+    END;
+    CREATE TRIGGER trg_embeddings_ad_gen AFTER DELETE ON embeddings BEGIN
+        UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE id = OLD.video_id;
+    END;
+    """,
 ]
 
 

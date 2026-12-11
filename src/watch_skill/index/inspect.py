@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 from watch_skill.errors import IndexError_
 from watch_skill.index.db import connect
-from watch_skill.index.store import check_freshness, get_video, require_current
+from watch_skill.index.store import _lookup_row, check_freshness, get_video, require_current
 from watch_skill.index.textnorm import normalize_for_search
 from watch_skill.perceive.budget import format_time
 
@@ -150,10 +150,10 @@ def _filter_digest(
 
 
 def _encode_cursor(
-    *, video_id: str, stamp: str, flt: str, offset: int
+    *, video_id: str, stamp: str, flt: str, offset: int, char_offset: int = 0
 ) -> str:
     body = json.dumps(
-        {"v": 1, "vid": video_id, "stamp": stamp, "flt": flt, "off": offset},
+        {"v": 2, "vid": video_id, "stamp": stamp, "flt": flt, "off": offset, "coff": char_offset},
         separators=(",", ":"),
     ).encode("utf-8")
     return base64.urlsafe_b64encode(body).decode("ascii").rstrip("=")
@@ -161,7 +161,7 @@ def _encode_cursor(
 
 def _decode_cursor(
     cursor: str, *, expected_vid: str, expected_stamp: str, expected_flt: str
-) -> int:
+) -> tuple[int, int]:
     padded = cursor + "=" * (-len(cursor) % 4)
     try:
         payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
@@ -171,21 +171,25 @@ def _decode_cursor(
             code="index.cursor_stale",
             fix="restart timeline pagination with `cursor=None`",
         ) from exc
+    ver = payload.get("v") if isinstance(payload, dict) else None
+    coff = payload.get("coff", 0) if isinstance(payload, dict) else None
     if (
         not isinstance(payload, dict)
-        or payload.get("v") != 1
+        or ver not in (1, 2)
         or payload.get("vid") != expected_vid
         or payload.get("stamp") != expected_stamp
         or payload.get("flt") != expected_flt
         or not isinstance(payload.get("off"), int)
         or payload["off"] < 0
+        or not isinstance(coff, int)
+        or coff < 0
     ):
         raise IndexError_(
             "timeline cursor no longer matches the indexed video revision or filter",
             code="index.cursor_stale",
             fix="the video index changed or cursor belongs to another query; restart with `cursor=None`",
         )
-    return int(payload["off"])
+    return int(payload["off"]), int(coff)
 
 
 def _safe_json_loads(raw: str | None) -> Any:
@@ -344,6 +348,137 @@ def get_video_info(video_id: str) -> dict[str, Any]:
     }
 
 
+_TIMELINE_PAGE_MAX_BYTES = 32768
+
+
+def _format_row_item(
+    r: sqlite3.Row,
+    snap: dict[str, Any],
+    *,
+    text_slice: tuple[int, int] | None = None,
+) -> tuple[dict[str, Any], str | None, str]:
+    """Build a timeline event item dict and return (item, text_field_name, full_text)."""
+    mod = r["modality"]
+    if mod == "transcript":
+        full_text = str(r["text"] or "")
+        field_name: str | None = "text"
+        chunk = full_text[text_slice[0] : text_slice[1]] if text_slice is not None else full_text
+        item: dict[str, Any] = {
+            "modality": "transcript",
+            "timestamp": float(r["ts"]),
+            "end_timestamp": float(r["end_ts"]),
+            "ref_id": int(r["ref_id"]),
+            "text": chunk,
+            "source": snap.get("transcript_source"),
+        }
+    elif mod == "ocr":
+        full_text = str(r["text"] or "")
+        field_name = "text"
+        chunk = full_text[text_slice[0] : text_slice[1]] if text_slice is not None else full_text
+        item = {
+            "modality": "ocr",
+            "timestamp": float(r["ts"]),
+            "ref_id": int(r["ref_id"]),
+            "scene_row_id": r["scene_row_id"],
+            "text": chunk,
+            "confidence": r["confidence"],
+            "bbox": [r["x1"], r["y1"], r["x2"], r["y2"]],
+        }
+    elif mod == "scene":
+        full_text = str(r["description"] or "") if r["description"] is not None else ""
+        field_name = "description" if r["description"] is not None else None
+        chunk = full_text[text_slice[0] : text_slice[1]] if (text_slice is not None and field_name) else full_text
+        item = {
+            "modality": "scene",
+            "timestamp": float(r["ts"]),
+            "ref_id": int(r["ref_id"]),
+            "scene_id": int(r["scene_id"]),
+            "reason": r["reason"],
+            "description": chunk if field_name else None,
+        }
+    else:
+        full_text = ""
+        field_name = None
+        fp = r["frame_path"]
+        item = {
+            "modality": "frame",
+            "timestamp": float(r["ts"]),
+            "ref_id": int(r["ref_id"]),
+            "scene_id": int(r["scene_id"]),
+            "reason": r["reason"],
+            "frame_path": fp,
+            "phash": r["phash"],
+            "exists": bool(fp and Path(fp).is_file()),
+        }
+
+    if text_slice is not None and field_name is not None:
+        c_start, c_end = text_slice
+        is_partial = c_end < len(full_text)
+        if c_start > 0 or is_partial:
+            item["chunk_start"] = c_start
+            item["chunk_end"] = c_end
+            item["total_chars"] = len(full_text)
+            item["text_truncated"] = is_partial
+    return item, field_name, full_text
+
+
+def _build_timeline_envelope(
+    *,
+    snap: dict[str, Any],
+    freshness: dict[str, Any],
+    selected: list[str],
+    start: float | None,
+    end: float | None,
+    total: int,
+    limit: int,
+    offset: int,
+    stamp: str,
+    flt: str,
+    page: list[dict[str, Any]],
+    next_pos: tuple[int, int] | None,
+) -> dict[str, Any]:
+    has_more = next_pos is not None
+    next_cursor = (
+        _encode_cursor(
+            video_id=snap["id"],
+            stamp=stamp,
+            flt=flt,
+            offset=next_pos[0],
+            char_offset=next_pos[1],
+        )
+        if next_pos is not None
+        else None
+    )
+    end_idx = offset + len(page)
+    notice = (
+        f"Showing items {offset + 1}-{max(offset + 1, end_idx)} of {total}; "
+        f"pass cursor='{next_cursor}' for the next page."
+        if has_more and page and next_cursor
+        else None
+    )
+    return {
+        "video_id": snap["id"],
+        "revision_id": snap.get("revision_id"),
+        "index_generation": int(snap.get("index_generation") or 1),
+        "freshness": freshness,
+        "modalities": selected,
+        "range": {"start": start, "end": end},
+        "total": total,
+        "returned": len(page),
+        "limit": limit,
+        "offset": offset,
+        "has_more": has_more,
+        "truncated": has_more,
+        "next_cursor": next_cursor,
+        "notice": notice,
+        "items": page,
+    }
+
+
+def _envelope_utf8_bytes(payload: dict[str, Any]) -> int:
+    return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+
 def get_timeline(
     video_id: str,
     start: float | None = None,
@@ -357,20 +492,15 @@ def get_timeline(
     """Return chronologically ordered index events with revision-bound pagination.
 
     Supports ``transcript``, ``ocr``, ``scene``, and ``frame`` (path metadata only;
-    never embeds frame image bytes or calls any LLM).
+    never embeds frame image bytes or calls any LLM). Enforces a strict 32 KiB
+    UTF-8 byte ceiling on every serialized page with continuable chunk cursors.
     """
-    row = _require_indexed_video(video_id)
-    freshness = require_current(video_id, allow_stale=allow_stale)
-
     if limit < 1 or limit > _MAX_TIMELINE_LIMIT:
         raise IndexError_(
             f"limit must be between 1 and {_MAX_TIMELINE_LIMIT} (got {limit})",
             code="index.invalid_limit",
             fix=f"pass `limit` between 1 and {_MAX_TIMELINE_LIMIT} (default {_DEFAULT_TIMELINE_LIMIT})",
         )
-
-    duration = float(row.get("duration_seconds") or 0.0)
-    lo, hi = _validate_range(start, end, duration)
 
     if modalities is None:
         selected = list(TIMELINE_MODALITIES)
@@ -397,20 +527,24 @@ def get_timeline(
     conn = connect()
     try:
         conn.execute("BEGIN")
-        vid = row["id"]
-        snap_row = conn.execute("SELECT * FROM videos WHERE id = ?", (vid,)).fetchone()
+        snap_row = _lookup_row(conn, video_id)
         if snap_row is None:
             raise IndexError_(
                 f"video not indexed: {video_id}",
                 code="index.video_not_found",
-                fix="run watch_video on it first, or list_videos()",
+                fix="run `watch-skill watch <source>` / `watch_video` first, or call `list_videos`",
             )
         snap = dict(snap_row)
+        vid = snap["id"]
+        freshness = require_current(video_id, allow_stale=allow_stale, conn=conn)
+        duration = float(snap.get("duration_seconds") or 0.0)
+        lo, hi = _validate_range(start, end, duration)
         stamp = _index_revision_stamp(conn, snap)
         flt = _filter_digest(start, end, selected)
         offset = 0
+        initial_coff = 0
         if cursor is not None and cursor != "":
-            offset = _decode_cursor(
+            offset, initial_coff = _decode_cursor(
                 cursor, expected_vid=vid, expected_stamp=stamp, expected_flt=flt
             )
 
@@ -456,114 +590,98 @@ def get_timeline(
         union_sql = " UNION ALL ".join(subqueries)
         total_row = conn.execute(f"SELECT COUNT(*) AS n FROM ({union_sql})", params).fetchone()
         total = int(total_row["n"]) if total_row else 0
-        if offset > total:
+        if offset > total or (offset == total and initial_coff > 0):
             raise IndexError_(
                 f"cursor offset {offset} exceeds timeline length {total}",
                 code="index.cursor_stale",
                 fix="restart timeline pagination with `cursor=None`",
             )
-        sql_rows = conn.execute(
+
+        sql_cur = conn.execute(
             f"SELECT * FROM ({union_sql}) ORDER BY ts ASC, mod_rank ASC, ref_id ASC LIMIT ? OFFSET ?",
             [*params, limit, offset],
-        ).fetchall()
+        )
+
+        page: list[dict[str, Any]] = []
+        next_pos: tuple[int, int] | None = None
+        row_idx = offset
+        while len(page) < limit:
+            r = sql_cur.fetchone()
+            if r is None:
+                break
+            c_start = initial_coff if row_idx == offset else 0
+            _, field_name, full_text = _format_row_item(r, snap)
+            if field_name is not None and c_start > len(full_text):
+                raise IndexError_(
+                    "timeline cursor offset exceeds record text length",
+                    code="index.cursor_stale",
+                    fix="restart timeline pagination with `cursor=None`",
+                )
+            slice_arg = (c_start, len(full_text)) if field_name is not None and c_start > 0 else None
+            cand_item, _, _ = _format_row_item(r, snap, text_slice=slice_arg)
+            after_full_pos = (row_idx + 1, 0) if (row_idx + 1) < total else None
+            cand_env = _build_timeline_envelope(
+                snap=snap, freshness=freshness, selected=selected, start=start, end=end,
+                total=total, limit=limit, offset=offset, stamp=stamp, flt=flt,
+                page=[*page, cand_item], next_pos=after_full_pos,
+            )
+            if _envelope_utf8_bytes(cand_env) <= _TIMELINE_PAGE_MAX_BYTES:
+                page.append(cand_item)
+                next_pos = after_full_pos
+                row_idx += 1
+                continue
+
+            if page and c_start == 0:
+                next_pos = (row_idx, 0)
+                break
+
+            if field_name is None or c_start >= len(full_text):
+                raise IndexError_(
+                    "timeline item metadata exceeds the 32 KiB response byte limit",
+                    code="index.page_overflow",
+                    fix="narrow `modalities` or inspect the record directly via `get_video_info`",
+                )
+
+            lo_end = c_start + 1
+            hi_end = min(len(full_text), c_start + _TIMELINE_PAGE_MAX_BYTES)
+            best_item: dict[str, Any] | None = None
+            best_end = c_start
+            while lo_end <= hi_end:
+                mid = (lo_end + hi_end) // 2
+                partial_pos = (row_idx, mid) if mid < len(full_text) else after_full_pos
+                trial_item, _, _ = _format_row_item(r, snap, text_slice=(c_start, mid))
+                trial_env = _build_timeline_envelope(
+                    snap=snap, freshness=freshness, selected=selected, start=start, end=end,
+                    total=total, limit=limit, offset=offset, stamp=stamp, flt=flt,
+                    page=[*page, trial_item], next_pos=partial_pos,
+                )
+                if _envelope_utf8_bytes(trial_env) <= _TIMELINE_PAGE_MAX_BYTES:
+                    best_item = trial_item
+                    best_end = mid
+                    lo_end = mid + 1
+                else:
+                    hi_end = mid - 1
+
+            if best_item is None or best_end <= c_start:
+                raise IndexError_(
+                    "timeline chunk could not fit inside the 32 KiB response byte limit",
+                    code="index.page_overflow",
+                    fix="reduce `limit` or inspect shorter timeline slices with `start`/`end`",
+                )
+            page.append(best_item)
+            if best_end < len(full_text):
+                next_pos = (row_idx, best_end)
+                break
+            next_pos = after_full_pos
+            row_idx += 1
+
+        return _build_timeline_envelope(
+            snap=snap, freshness=freshness, selected=selected, start=start, end=end,
+            total=total, limit=limit, offset=offset, stamp=stamp, flt=flt,
+            page=page, next_pos=next_pos,
+        )
     finally:
         conn.close()
-
-    max_item_chars = 16000
-    max_page_bytes = 32768
-    page: list[dict[str, Any]] = []
-    acc_bytes = 0
-    for r in sql_rows:
-        mod = r["modality"]
-        if mod == "transcript":
-            txt = str(r["text"] or "")
-            item_trunc = len(txt) > max_item_chars
-            if item_trunc:
-                txt = txt[:max_item_chars] + "... [truncated]"
-            ev_item: dict[str, Any] = {
-                "modality": "transcript",
-                "timestamp": float(r["ts"]),
-                "end_timestamp": float(r["end_ts"]),
-                "ref_id": int(r["ref_id"]),
-                "text": txt,
-                "source": snap.get("transcript_source"),
-            }
-            if item_trunc:
-                ev_item["text_truncated"] = True
-        elif mod == "ocr":
-            txt = str(r["text"] or "")
-            item_trunc = len(txt) > max_item_chars
-            if item_trunc:
-                txt = txt[:max_item_chars] + "... [truncated]"
-            ev_item = {
-                "modality": "ocr",
-                "timestamp": float(r["ts"]),
-                "ref_id": int(r["ref_id"]),
-                "scene_row_id": r["scene_row_id"],
-                "text": txt,
-                "confidence": r["confidence"],
-                "bbox": [r["x1"], r["y1"], r["x2"], r["y2"]],
-            }
-            if item_trunc:
-                ev_item["text_truncated"] = True
-        elif mod == "scene":
-            ev_item = {
-                "modality": "scene",
-                "timestamp": float(r["ts"]),
-                "ref_id": int(r["ref_id"]),
-                "scene_id": int(r["scene_id"]),
-                "reason": r["reason"],
-                "description": r["description"],
-            }
-        else:
-            fp = r["frame_path"]
-            ev_item = {
-                "modality": "frame",
-                "timestamp": float(r["ts"]),
-                "ref_id": int(r["ref_id"]),
-                "scene_id": int(r["scene_id"]),
-                "reason": r["reason"],
-                "frame_path": fp,
-                "phash": r["phash"],
-                "exists": bool(fp and Path(fp).is_file()),
-            }
-        item_bytes = len(json.dumps(ev_item, ensure_ascii=False).encode("utf-8"))
-        if page and (acc_bytes + item_bytes) > max_page_bytes:
-            break
-        page.append(ev_item)
-        acc_bytes += item_bytes
-
-    next_offset = offset + len(page)
-    has_more = next_offset < total
-    next_cursor = (
-        _encode_cursor(video_id=snap["id"], stamp=stamp, flt=flt, offset=next_offset)
-        if has_more
-        else None
-    )
-    notice = (
-        f"Showing items {offset + 1}-{next_offset} of {total}; "
-        f"pass cursor='{next_cursor}' for the next page."
-        if has_more and page
-        else None
-    )
-
-    return {
-        "video_id": snap["id"],
-        "revision_id": snap.get("revision_id"),
-        "index_generation": int(snap.get("index_generation") or 1),
-        "freshness": freshness,
-        "modalities": selected,
-        "range": {"start": start, "end": end},
-        "total": total,
-        "returned": len(page),
-        "limit": limit,
-        "offset": offset,
-        "has_more": has_more,
-        "truncated": has_more,
-        "next_cursor": next_cursor,
-        "notice": notice,
-        "items": page,
-    }
 
 
 def _dedupe_text_items(items: list[dict[str, Any]], key: str = "text") -> list[dict[str, Any]]:

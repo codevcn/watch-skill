@@ -400,7 +400,7 @@ def test_v12_index_generation_inplace_update_and_payload_byte_caps(tmp_path: Pat
     with pytest.raises(IndexError_) as stale_cur:
         get_timeline(vid, modalities=["transcript"], limit=10, cursor=p1["next_cursor"])
     assert stale_cur.value.code == "index.cursor_stale"
-    assert get_timeline(vid, modalities=["transcript"], limit=10)["index_generation"] == 2
+    assert get_timeline(vid, modalities=["transcript"], limit=10)["index_generation"] > p1["index_generation"]
 
 
 def test_compare_videos_five_max_and_no_implicit_reanalysis(
@@ -423,3 +423,147 @@ def test_compare_videos_five_max_and_no_implicit_reanalysis(
     comp5 = compare_videos(vids, criteria="shared_token")
     assert len(comp5["video_ids"]) == 5
     assert any(sim["topic"] == "shared_token" for sim in comp5["similarities"])
+
+
+def test_r2_timeline_hard_32k_byte_limit_multibyte_and_scene_continuation(
+    tmp_path: Path,
+) -> None:
+    from watch_skill.index.db import connect as db_connect
+    from watch_skill.index.store import set_scene_description
+
+    huge_unicode_seg = ("Tiếng Việt kiểm thử 🎬 data payload! " * 1200).strip()
+    assert len(huge_unicode_seg.encode("utf-8")) > 45000
+
+    vid, _ = _seed_video(
+        tmp_path,
+        "huge_mb.mp4",
+        duration=40.0,
+        segments=[
+            Segment(1.0, 10.0, huge_unicode_seg),
+            Segment(12.0, 20.0, "Trailing short segment after giant chunk"),
+        ],
+        timestamps=[2.0, 15.0],
+    )
+
+    huge_scene_desc = ("Scene detail 🖼️ phân cảnh chi tiết " * 1100).strip()
+    assert len(huge_scene_desc.encode("utf-8")) > 40000
+    conn = db_connect()
+    try:
+        scn_id = conn.execute(
+            "SELECT id FROM scenes WHERE video_id = ? ORDER BY timestamp LIMIT 1", (vid,)
+        ).fetchone()["id"]
+        with conn:
+            set_scene_description(conn, scn_id, huge_scene_desc)
+    finally:
+        conn.close()
+
+    # Check transcript continuation pages reconstruct 100% of huge multibyte Unicode
+    collected_tr: list[str] = []
+    cur = None
+    pages = 0
+    while True:
+        page = get_timeline(vid, modalities=["transcript"], limit=200, cursor=cur)
+        pages += 1
+        raw_bytes = len(json.dumps(page, ensure_ascii=False).encode("utf-8"))
+        assert raw_bytes <= 32768, f"page exceeded 32 KiB limit: {raw_bytes}"
+        for it in page["items"]:
+            if it["ref_id"] == page["items"][0]["ref_id"] and it["timestamp"] == 1.0:
+                collected_tr.append(it["text"])
+        if not page["has_more"]:
+            assert page["next_cursor"] is None
+            break
+        assert page["next_cursor"]
+        cur = page["next_cursor"]
+    assert pages >= 2
+    assert "".join(collected_tr) == huge_unicode_seg
+
+    # Check oversized scene description obeys 32 KiB bound and reconstructs completely
+    collected_scn: list[str] = []
+    cur = None
+    while True:
+        sp = get_timeline(vid, modalities=["scene"], limit=50, cursor=cur)
+        raw_bytes = len(json.dumps(sp, ensure_ascii=False).encode("utf-8"))
+        assert raw_bytes <= 32768
+        for it in sp["items"]:
+            if it["description"] is not None:
+                collected_scn.append(it["description"])
+        if not sp["has_more"]:
+            break
+        cur = sp["next_cursor"]
+    assert "".join(collected_scn) == huge_scene_desc
+
+
+def test_r2_triggers_invalidate_cursor_on_all_mutations_and_forget(
+    tmp_path: Path,
+) -> None:
+    from watch_skill.index.db import connect as db_connect
+    from watch_skill.index.store import forget_video, get_video
+
+    vid, _ = _seed_video(
+        tmp_path,
+        "trigger_cur.mp4",
+        duration=20.0,
+        segments=[Segment(1.0, 4.0, "alpha_001"), Segment(5.0, 9.0, "beta_0002")],
+        ocr_by_idx={0: [OcrBlock("BOX_A", (0, 0, 10, 10), 0.9)]},
+        timestamps=[1.0, 5.0],
+    )
+
+    p1 = get_timeline(vid, limit=1)
+    assert p1["index_generation"] == 1
+    assert p1["next_cursor"]
+
+    conn = db_connect()
+    try:
+        # 1. Exact same-length text update -> trigger bumps generation -> cursor stale
+        with conn:
+            conn.execute(
+                "UPDATE segments SET text = 'omega_999' WHERE video_id = ? AND text = 'alpha_001'",
+                (vid,),
+            )
+    finally:
+        conn.close()
+
+    with pytest.raises(IndexError_) as e1:
+        get_timeline(vid, limit=1, cursor=p1["next_cursor"])
+    assert e1.value.code == "index.cursor_stale"
+
+    p2 = get_timeline(vid, limit=1)
+    assert p2["index_generation"] == 2
+    assert p2["next_cursor"]
+
+    conn = db_connect()
+    try:
+        # 2. Timestamp-only update on ocr_blocks
+        with conn:
+            conn.execute(
+                "UPDATE ocr_blocks SET timestamp = 2.25 WHERE video_id = ?", (vid,)
+            )
+    finally:
+        conn.close()
+
+    with pytest.raises(IndexError_) as e2:
+        get_timeline(vid, limit=1, cursor=p2["next_cursor"])
+    assert e2.value.code == "index.cursor_stale"
+
+    p3 = get_timeline(vid, limit=1)
+    assert p3["index_generation"] == 3
+
+    conn = db_connect()
+    try:
+        # 3. Direct DELETE on segments
+        with conn:
+            conn.execute(
+                "DELETE FROM segments WHERE video_id = ? AND text = 'beta_0002'", (vid,)
+            )
+    finally:
+        conn.close()
+
+    with pytest.raises(IndexError_) as e3:
+        get_timeline(vid, limit=1, cursor=p3["next_cursor"])
+    assert e3.value.code == "index.cursor_stale"
+    assert get_timeline(vid, limit=1)["index_generation"] == 4
+
+    # 4. Cascade delete via forget_video must succeed cleanly with v13 triggers
+    res = forget_video(vid)
+    assert res["id"] == vid
+    assert get_video(vid) is None

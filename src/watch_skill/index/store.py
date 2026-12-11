@@ -217,7 +217,6 @@ def set_scene_description(conn: sqlite3.Connection, scene_row_id: int, descripti
         return
     conn.execute("UPDATE scenes SET description = ? WHERE id = ?", (description, scene_row_id))
     _index_texts(conn, row["video_id"], [("scene", scene_row_id, row["timestamp"], description)])
-    bump_index_generation(conn, row["video_id"])
 
 
 def _index_texts(conn: sqlite3.Connection, video_id: str, items: list[tuple]) -> None:
@@ -370,6 +369,10 @@ def index_watch_result(result: WatchResult, describe_scenes: bool = True) -> str
         try:
             with conn:
                 video_id = _video_id_for_result(conn, result)
+                existed_before = (
+                    conn.execute("SELECT 1 FROM videos WHERE id = ?", (video_id,)).fetchone()
+                    is not None
+                )
             frames_dir, displaced = _persist_frames(result, video_id)
             try:
                 with conn:
@@ -390,6 +393,18 @@ def index_watch_result(result: WatchResult, describe_scenes: bool = True) -> str
         finally:
             conn.close()
         _distill_notes_safely(video_id)
+        if not existed_before:
+            # Normalize initial post-ingest generation to 1 so fresh videos start at
+            # a deterministic baseline while every post-ingest mutation advances monotonically.
+            norm_conn = connect()
+            try:
+                with norm_conn:
+                    norm_conn.execute(
+                        "UPDATE videos SET index_generation = 1 WHERE id = ?",
+                        (video_id,),
+                    )
+            finally:
+                norm_conn.close()
         return video_id
 
 
@@ -456,7 +471,8 @@ def augment_video(video_id: str, perception: Any) -> int:
                         )
                         to_embed.append(("ocr", ocr_cur.lastrowid, frame.timestamp_seconds, block.text))
                 _index_texts(conn, video_id, to_embed)
-                bump_index_generation(conn, video_id)
+                if not perception.frames:
+                    bump_index_generation(conn, video_id)
                 return len(to_embed)
         finally:
             conn.close()
@@ -509,7 +525,9 @@ def get_video(video_id_or_source: str) -> dict[str, Any] | None:
         conn.close()
 
 
-def check_freshness(video_id_or_source: str) -> dict[str, Any]:
+def check_freshness(
+    video_id_or_source: str, *, conn: sqlite3.Connection | None = None
+) -> dict[str, Any]:
     """Whether the indexed artifacts still describe what the source holds now.
 
     Callers that are about to present stored evidence as current — ask, moment,
@@ -522,7 +540,9 @@ def check_freshness(video_id_or_source: str) -> dict[str, Any]:
     from watch_skill.index.revisions import get_alias_state, resolve_alias
 
     candidate = video_id_or_source.strip()
-    conn = connect()
+    owns_conn = conn is None
+    if conn is None:
+        conn = connect()
     try:
         row = _lookup_row(conn, candidate)
         if row is None:
@@ -564,11 +584,15 @@ def check_freshness(video_id_or_source: str) -> dict[str, Any]:
             "alias": alias,
         }
     finally:
-        conn.close()
+        if owns_conn:
+            conn.close()
 
 
 def require_current(
-    video_id_or_source: str, *, allow_stale: bool = False
+    video_id_or_source: str,
+    *,
+    allow_stale: bool = False,
+    conn: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
     """Gate every read that presents stored artifacts as current evidence.
 
@@ -582,7 +606,7 @@ def require_current(
     from watch_skill.errors import StaleContentError
     from watch_skill.identity import Freshness
 
-    state = check_freshness(video_id_or_source)
+    state = check_freshness(video_id_or_source, conn=conn)
     if allow_stale or state["state"] not in (
         Freshness.STALE.value, Freshness.REFRESH_REQUIRED.value
     ):

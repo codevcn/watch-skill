@@ -166,7 +166,7 @@ def _dedup_candidates(
     """Collapse exact-same target timestamps, keeping highest-priority pinned metadata."""
     by_ts: dict[float, tuple[float, int, str, bool]] = {}
     for ts, sid, reason, pinned in sorted(candidates, key=lambda x: (x[0], not x[3])):
-        key = round(ts, 4)
+        key = round(ts, 6)
         existing = by_ts.get(key)
         if existing is None or (pinned and not existing[3]):
             by_ts[key] = (ts, sid, reason, pinned)
@@ -243,7 +243,7 @@ def _extract_and_dedup(
             continue
         extracted_ok += 1
 
-        actual_ts = round(res.actual_seconds, 3)
+        actual_ts = round(res.actual_seconds, 6)
         phash = scenes.compute_phash(res.path)
         with Image.open(res.path) as im:
             gray = np.asarray(im.convert("L"), dtype=np.int16)
@@ -280,7 +280,7 @@ def _extract_and_dedup(
         frame = Frame(
             index=len(kept),
             timestamp_seconds=actual_ts,
-            requested_seconds=round(req_ts, 3),
+            requested_seconds=round(req_ts, 6),
             path=final_path,
             scene_id=scene_id,
             phash=phash,
@@ -399,6 +399,7 @@ def _build_coverage(
     engine: str,
     focused: bool,
     ocr_report: dict[str, Any],
+    full_decode_verified: bool = False,
 ) -> dict[str, Any]:
     win_span = max(0.0, hi - lo)
     clamped_ts = sorted(min(hi, max(lo, f.timestamp_seconds)) for f in frames)
@@ -455,14 +456,13 @@ def _build_coverage(
     else:
         status = "ok"
 
-    native_fps = float(meta.fps) if meta.fps is not None and meta.fps > 0 else None
+    # Sampling is only exhaustive when a full-decode enumeration proves every
+    # decoded frame in the requested window was observed without cap truncation.
     is_exhaustive = bool(
-        win_span > 0
+        full_decode_verified
+        and win_span > 0
         and len(frames) > 0
         and failed_extract == 0
-        and native_fps is not None
-        and candidate_count >= max(1, int(math.ceil(win_span * native_fps * 0.9)))
-        and max_gap <= (1.5 / native_fps + 0.05)
     )
 
     return {
@@ -570,8 +570,28 @@ def perceive(
 
     meta = metadata if metadata is not None else media.probe(video_path)
     lo = float(start_seconds) if start_seconds is not None else 0.0
-    hi = float(end_seconds) if end_seconds is not None else meta.duration_seconds
+    hi_raw = float(end_seconds) if end_seconds is not None else meta.duration_seconds
     focused = start_seconds is not None or end_seconds is not None
+    if lo < 0.0:
+        raise PerceptionError(
+            f"empty time window: start={lo} end={hi_raw}",
+            code="perceive.bad_window",
+            fix="start must be non-negative and less than end",
+        )
+    if meta.duration_seconds > 0.0:
+        if start_seconds is not None and lo >= meta.duration_seconds + 1e-6:
+            raise PerceptionError(
+                f"start {lo:.3f}s exceeds video duration ({meta.duration_seconds:.3f}s)",
+                code="perceive.bad_window",
+                fix=f"pass start below {meta.duration_seconds:.3f}s",
+            )
+        if end_seconds is not None and hi_raw > meta.duration_seconds + 0.05:
+            raise PerceptionError(
+                f"end {hi_raw:.3f}s exceeds video duration ({meta.duration_seconds:.3f}s)",
+                code="perceive.bad_window",
+                fix=f"pass end at most {meta.duration_seconds:.3f}s",
+            )
+    hi = min(hi_raw, meta.duration_seconds) if meta.duration_seconds > 0.0 else hi_raw
     if hi <= lo:
         raise PerceptionError(
             f"empty time window: start={lo} end={hi}",

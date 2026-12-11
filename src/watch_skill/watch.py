@@ -74,6 +74,12 @@ def _validate_window(
             code="perceive.bad_window",
             fix=f"use a start below {duration:.0f}s, or drop the window to watch the whole video",
         )
+    if duration > 0 and end is not None and end > duration + 0.05:
+        raise PerceptionError(
+            f"end {end:.1f}s exceeds the video duration ({duration:.1f}s)",
+            code="perceive.bad_window",
+            fix=f"use an end at most {duration:.1f}s, or drop end to watch to the end",
+        )
 
 
 def watch(
