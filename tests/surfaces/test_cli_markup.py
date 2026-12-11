@@ -52,10 +52,19 @@ def test_the_extras_survive_the_terminal() -> None:
         f"reinstalls the base package: {text!r}")
 
 
-def test_a_status_is_still_coloured() -> None:
+def test_a_status_is_still_coloured(monkeypatch) -> None:
     """Escaping the detail must not disarm the markup this file does author."""
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
     buffer = io.StringIO()
-    console = Console(file=buffer, width=200, force_terminal=True, highlight=False)
+    console = Console(
+        file=buffer,
+        width=200,
+        force_terminal=True,
+        color_system="standard",
+        no_color=False,
+        highlight=False,
+    )
     original = cli._console
     cli._console = console
     try:

@@ -393,7 +393,12 @@ def _answer_question_body(
     do_verify = verify if verify is not None else settings.answer_verify_enabled
     model_rejected = False
     if do_verify and evidence:
-        tiers = _tiers_for_policy(settings, confidence, target)
+        from watch_skill.policy import get_policy  # noqa: PLC0415
+
+        allow_cloud = verify is True or not (
+            getattr(settings, "offline", False) or get_policy().offline
+        )
+        tiers = _tiers_for_policy(settings, confidence, target, allow_cloud=allow_cloud)
         for tier in tiers:
             call_cost = estimate_verify_cost(len(frames), question + lessons)
             if spent + call_cost > budget:
@@ -481,7 +486,9 @@ def _answer_question_body(
     return answer
 
 
-def _tiers_for_policy(settings, confidence: float, target: float) -> list[str]:
+def _tiers_for_policy(
+    settings, confidence: float, target: float, *, allow_cloud: bool = True
+) -> list[str]:
     """THE COST POLICY: which model tiers a verify pass may touch.
 
     - ``cheapest`` (default): cheapest path that clears confidence wins —
@@ -497,7 +504,7 @@ def _tiers_for_policy(settings, confidence: float, target: float) -> list[str]:
         tiers = ["strong"]
     else:
         tiers = ["cheap"] if confidence >= target else ["cheap", "strong"]
-    if policy == "offline_only":
+    if policy == "offline_only" or not allow_cloud:
         def local(tier: str) -> bool:
             provider = (settings.vision_cheap_provider if tier == "cheap"
                         else settings.vision_strong_provider)

@@ -157,7 +157,8 @@ def test_embeddings_offline_respects_local_files_only_without_latching(
     with use_policy(ExecutionPolicy(offline=False)):
         model = embeddings._get_model("BAAI/bge-small-en-v1.5")
     assert model is not None
-    assert calls[1].get("local_files_only") is False
+    assert [c.get("local_files_only") for c in calls] == [True, True, False]
+    assert calls[-1].get("local_files_only") is False
     embeddings.release_models()
 
 

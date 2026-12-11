@@ -517,3 +517,33 @@ def test_r2_offline_bootstraps_updater_adapter_child_ffmpeg_and_injection(
     assert ans.text.startswith("Status OK shown at 0:01.")
     assert "HACKED" not in ans.text.split("\n\n", 1)[0]
     assert attempts_are_empty(no_network)
+
+
+def test_r3_offline_answer_skips_cloud_verify_automatically_unless_explicit(
+    tmp_path: Path, every_key_set: None, no_network: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Offline auto ask degrades gracefully to local evidence; explicit verify=True still enforces PolicyError."""
+    from watch_skill.answer import answer_question
+    from watch_skill.index.store import index_watch_result
+    from watch_skill.transcribe.types import Segment, Transcript
+    from watch_skill.watch import watch
+
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(tmp_path / "offline_ask_data"))
+    monkeypatch.setenv("WATCHSKILL_OFFLINE", "1")
+    reset_settings()
+
+    clip = _clip(tmp_path / "err502.mp4")
+    res = watch(str(clip), transcript_only=True)
+    res.transcript = Transcript(segments=[Segment(0.5, 2.0, "Server returned HTTP 502 error.")], source="captions")
+    vid = index_watch_result(res, describe_scenes=False)
+
+    # Auto verify (verify=None across CLI ask, MCP ask_video, REST /v1/answer) succeeds locally.
+    ans = answer_question(vid, "What error did the server return?", use_cache=False)
+    assert ans.verified is False
+    assert "502" in ans.text
+
+    # Explicit opt-in verify=True on a cloud provider still raises PolicyError cleanly.
+    with pytest.raises(PolicyError) as err:
+        answer_question(vid, "What error did the server return?", verify=True, use_cache=False)
+    assert err.value.code == "policy.cloud_model_denied"
+    assert attempts_are_empty(no_network)
