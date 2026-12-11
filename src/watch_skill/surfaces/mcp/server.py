@@ -76,11 +76,10 @@ def _run_watch(
     transcript_only: bool = False,
     cloud_stt: bool | None = None,
 ) -> tuple[str, Any]:
-    """The synchronous watch+index pipeline shared by both watch paths."""
-    from watch_skill.index import index_watch_result
-    from watch_skill.watch import watch
+    """The synchronous watch+index pipeline shared by all four surfaces."""
+    from watch_skill.watch import watch_and_index
 
-    result = watch(
+    result = watch_and_index(
         source,
         start_seconds=start_seconds,
         end_seconds=end_seconds,
@@ -91,9 +90,8 @@ def _run_watch(
         allow_cloud_stt=cloud_stt,
         on_progress=progress_cb,
     )
-    progress_cb("indexing (search + embeddings + scene descriptions)", 0.9)
-    video_id = index_watch_result(result)
-    return video_id, result
+    assert result.video_id is not None
+    return result.video_id, result
 
 
 def _maybe_ui(video_id: str) -> list[Any]:

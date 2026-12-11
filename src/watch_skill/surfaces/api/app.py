@@ -173,15 +173,14 @@ def create_app() -> FastAPI:
     @app.post("/v1/watch", tags=["video"])
     def watch_video(req: WatchRequest) -> dict[str, Any]:
         """Analyze + index any video source; the REST twin of MCP watch_video."""
-        from watch_skill.index import index_watch_result
         from watch_skill.report import render_report
-        from watch_skill.watch import watch
+        from watch_skill.watch import watch_and_index
 
         try:
             start_seconds, end_seconds, cues = parse_watch_times(
                 req.start, req.end, req.timestamps
             )
-            result = watch(
+            result = watch_and_index(
                 req.source,
                 start_seconds=start_seconds,
                 end_seconds=end_seconds,
@@ -191,7 +190,7 @@ def create_app() -> FastAPI:
                 transcript_only=req.transcript_only,
                 allow_cloud_stt=req.cloud_stt,
             )
-            video_id = index_watch_result(result)
+            video_id = result.video_id
         except WatchSkillError as exc:
             raise _http_error(exc) from exc
         frames = [str(f.path) for f in (result.perception.frames if result.perception else [])]

@@ -414,6 +414,10 @@ MIGRATIONS: list[Migration] = [
     ALTER TABLE videos ADD COLUMN codec TEXT;
     ALTER TABLE videos ADD COLUMN coverage_json TEXT;
     """,
+    # v12 — monotonic per-video index_generation for atomic snapshot cursor validation.
+    """
+    ALTER TABLE videos ADD COLUMN index_generation INTEGER NOT NULL DEFAULT 1;
+    """,
 ]
 
 

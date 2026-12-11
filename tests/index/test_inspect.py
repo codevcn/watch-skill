@@ -334,3 +334,92 @@ def test_compare_videos_strict_set_and_grounded_evidence(tmp_path: Path) -> None
     assert comp["unique_per_video"][vid_a]
     assert comp["unique_per_video"][vid_b]
     assert any(d["aspect"] == "duration" for d in comp["differences"])
+    assert any("sampled indexed evidence" in d["summary"] for d in comp["differences"])
+
+
+def test_v12_index_generation_inplace_update_and_payload_byte_caps(tmp_path: Path) -> None:
+    from watch_skill.index.db import connect as db_connect
+    from watch_skill.index.store import set_scene_description
+
+    vid, _ = _seed_video(
+        tmp_path,
+        "gen_v12.mp4",
+        duration=60.0,
+        segments=[
+            Segment(1.0, 5.0, "A" * 12000),
+            Segment(11.0, 15.0, "B" * 12000),
+            Segment(21.0, 25.0, "C" * 12000),
+            Segment(31.0, 35.0, "D" * 12000),
+            Segment(41.0, 45.0, "E" * 100),
+            Segment(51.0, 55.0, "Final conclusion at fifty seconds"),
+        ],
+        timestamps=[2.0, 12.0, 22.0, 32.0, 42.0, 52.0],
+    )
+
+    # Byte-bounded pagination splits huge payloads while keeping all rows reachable.
+    p1 = get_timeline(vid, modalities=["transcript"], limit=10)
+    assert p1["index_generation"] == 1
+    assert p1["total"] == 6
+    assert p1["returned"] < 6
+    assert p1["has_more"] is True
+    collected = list(p1["items"])
+    cur = p1["next_cursor"]
+    while cur:
+        nxt = get_timeline(vid, modalities=["transcript"], limit=10, cursor=cur)
+        collected.extend(nxt["items"])
+        cur = nxt["next_cursor"]
+    assert len(collected) == 6
+
+    # Brief summary spreads across 6+ sections so trailing end section is never dropped.
+    brief = summarize_video(vid, detail="brief")
+    assert brief["sections"][0]["start"] < 15.0
+    assert brief["sections"][-1]["end"] >= 50.0
+
+    # Invalid ranges (NaN, Inf, past duration) rejected cleanly.
+    for kw in (
+        {"start": float("nan")},
+        {"end": float("inf")},
+        {"start": 70.0},
+        {"end": 75.0},
+    ):
+        with pytest.raises(IndexError_) as bad_rng:
+            get_timeline(vid, **kw)
+        assert bad_rng.value.code == "index.invalid_range"
+
+    # In-place update (scene description -> bumps index_generation) invalidates open cursors.
+    conn = db_connect()
+    try:
+        scn_row_id = conn.execute(
+            "SELECT id FROM scenes WHERE video_id = ? ORDER BY timestamp LIMIT 1", (vid,)
+        ).fetchone()["id"]
+        with conn:
+            set_scene_description(conn, scn_row_id, "Updated slide description")
+    finally:
+        conn.close()
+
+    with pytest.raises(IndexError_) as stale_cur:
+        get_timeline(vid, modalities=["transcript"], limit=10, cursor=p1["next_cursor"])
+    assert stale_cur.value.code == "index.cursor_stale"
+    assert get_timeline(vid, modalities=["transcript"], limit=10)["index_generation"] == 2
+
+
+def test_compare_videos_five_max_and_no_implicit_reanalysis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vids = [
+        _seed_video(
+            tmp_path,
+            f"clip_{i}.mp4",
+            duration=10.0 + i,
+            segments=[Segment(1.0, 4.0, f"shared_token unique_{i}")],
+        )[0]
+        for i in range(5)
+    ]
+
+    def _boom(*_a, **_kw):
+        raise AssertionError("compare_videos must never trigger watch or download")
+
+    monkeypatch.setattr("watch_skill.watch.watch", _boom)
+    comp5 = compare_videos(vids, criteria="shared_token")
+    assert len(comp5["video_ids"]) == 5
+    assert any(sim["topic"] == "shared_token" for sim in comp5["similarities"])

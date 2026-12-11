@@ -50,25 +50,58 @@ def _require_indexed_video(video_id: str) -> dict[str, Any]:
 def _validate_range(
     start: float | None, end: float | None, duration: float
 ) -> tuple[float, float]:
-    if start is not None and start < 0:
-        raise IndexError_(
-            f"start must be non-negative (got {start})",
-            code="index.invalid_range",
-            fix="pass a non-negative `start` timestamp in seconds",
-        )
-    if end is not None and end < 0:
-        raise IndexError_(
-            f"end must be non-negative (got {end})",
-            code="index.invalid_range",
-            fix="pass a non-negative `end` timestamp in seconds",
-        )
-    if start is not None and end is not None and end <= start:
+    import math
+
+    lo = 0.0
+    if start is not None:
+        try:
+            lo = float(start)
+        except (TypeError, ValueError) as exc:
+            raise IndexError_(
+                f"invalid start timestamp: {start!r}",
+                code="index.invalid_range",
+                fix="pass a finite non-negative `start` timestamp in seconds",
+            ) from exc
+        if not math.isfinite(lo) or lo < 0.0:
+            raise IndexError_(
+                f"start must be a finite non-negative number (got {start})",
+                code="index.invalid_range",
+                fix="pass a finite non-negative `start` timestamp in seconds",
+            )
+    if end is not None:
+        try:
+            hi_cand = float(end)
+        except (TypeError, ValueError) as exc:
+            raise IndexError_(
+                f"invalid end timestamp: {end!r}",
+                code="index.invalid_range",
+                fix="pass a finite non-negative `end` timestamp in seconds",
+            ) from exc
+        if not math.isfinite(hi_cand) or hi_cand < 0.0:
+            raise IndexError_(
+                f"end must be a finite non-negative number (got {end})",
+                code="index.invalid_range",
+                fix="pass a finite non-negative `end` timestamp in seconds",
+            )
+    if start is not None and end is not None and float(end) <= lo:
         raise IndexError_(
             f"end ({end}) must be greater than start ({start})",
             code="index.invalid_range",
             fix="pass `end` strictly greater than `start`, or omit one bound",
         )
-    lo = float(start) if start is not None else 0.0
+    if duration > 0.0:
+        if start is not None and lo >= duration + 1e-6:
+            raise IndexError_(
+                f"start ({lo:.2f}s) exceeds video duration ({duration:.2f}s)",
+                code="index.invalid_range",
+                fix=f"pass `start` below {duration:.2f}s",
+            )
+        if end is not None and float(end) > duration + 0.05:
+            raise IndexError_(
+                f"end ({float(end):.2f}s) exceeds video duration ({duration:.2f}s)",
+                code="index.invalid_range",
+                fix=f"pass `end` at most {duration:.2f}s (or omit it for full duration)",
+            )
     if end is not None:
         hi = float(end)
     elif duration > 0:
@@ -82,23 +115,27 @@ def _index_revision_stamp(conn: sqlite3.Connection, video: dict[str, Any]) -> st
     """Digest binding timeline pagination to this video's current index contents."""
     vid = video["id"]
     seg = conn.execute(
-        "SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS m FROM segments WHERE video_id = ?",
+        "SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS m, COALESCE(SUM(LENGTH(text)), 0) AS b "
+        "FROM segments WHERE video_id = ?",
         (vid,),
     ).fetchone()
     scn = conn.execute(
-        "SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS m FROM scenes WHERE video_id = ?",
+        "SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS m, "
+        "COALESCE(SUM(LENGTH(COALESCE(description, ''))), 0) AS b FROM scenes WHERE video_id = ?",
         (vid,),
     ).fetchone()
     ocr = conn.execute(
-        "SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS m FROM ocr_blocks WHERE video_id = ?",
+        "SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS m, COALESCE(SUM(LENGTH(text)), 0) AS b "
+        "FROM ocr_blocks WHERE video_id = ?",
         (vid,),
     ).fetchone()
     raw = "|".join([
         vid,
         str(video.get("revision_id") or ""),
         str(video.get("content_digest") or ""),
+        str(video.get("index_generation") or 1),
         str(video.get("last_analyzed_at") or ""),
-        f"{seg['n']}:{seg['m']}:{scn['n']}:{scn['m']}:{ocr['n']}:{ocr['m']}",
+        f"{seg['n']}:{seg['m']}:{seg['b']}:{scn['n']}:{scn['m']}:{scn['b']}:{ocr['n']}:{ocr['m']}:{ocr['b']}",
     ])
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
@@ -359,8 +396,17 @@ def get_timeline(
 
     conn = connect()
     try:
+        conn.execute("BEGIN")
         vid = row["id"]
-        stamp = _index_revision_stamp(conn, row)
+        snap_row = conn.execute("SELECT * FROM videos WHERE id = ?", (vid,)).fetchone()
+        if snap_row is None:
+            raise IndexError_(
+                f"video not indexed: {video_id}",
+                code="index.video_not_found",
+                fix="run watch_video on it first, or list_videos()",
+            )
+        snap = dict(snap_row)
+        stamp = _index_revision_stamp(conn, snap)
         flt = _filter_digest(start, end, selected)
         offset = 0
         if cursor is not None and cursor != "":
@@ -368,91 +414,129 @@ def get_timeline(
                 cursor, expected_vid=vid, expected_stamp=stamp, expected_flt=flt
             )
 
-        items: list[dict[str, Any]] = []
+        subqueries: list[str] = []
+        params: list[Any] = []
+        hi_bound = hi if hi < float("inf") else 1e15
         if "transcript" in selected:
-            for seg in conn.execute(
-                "SELECT id, start, end, text FROM segments "
-                "WHERE video_id = ? AND end >= ? AND start <= ? ORDER BY start, id",
-                (vid, lo, hi),
-            ).fetchall():
-                items.append({
-                    "modality": "transcript",
-                    "timestamp": float(seg["start"]),
-                    "end_timestamp": float(seg["end"]),
-                    "ref_id": int(seg["id"]),
-                    "text": seg["text"],
-                    "source": row.get("transcript_source"),
-                })
-
+            subqueries.append(
+                "SELECT start AS ts, 0 AS mod_rank, id AS ref_id, 'transcript' AS modality, "
+                "end AS end_ts, text, NULL AS scene_row_id, NULL AS confidence, "
+                "NULL AS x1, NULL AS y1, NULL AS x2, NULL AS y2, "
+                "NULL AS scene_id, NULL AS reason, NULL AS description, NULL AS frame_path, NULL AS phash "
+                "FROM segments WHERE video_id = ? AND end >= ? AND start <= ?"
+            )
+            params.extend([vid, lo, hi_bound])
         if "ocr" in selected:
-            for block in conn.execute(
-                "SELECT id, scene_row_id, timestamp, text, x1, y1, x2, y2, confidence "
-                "FROM ocr_blocks WHERE video_id = ? AND timestamp BETWEEN ? AND ? "
-                "ORDER BY timestamp, id",
-                (vid, lo, hi),
-            ).fetchall():
-                items.append({
-                    "modality": "ocr",
-                    "timestamp": float(block["timestamp"]),
-                    "ref_id": int(block["id"]),
-                    "scene_row_id": block["scene_row_id"],
-                    "text": block["text"],
-                    "confidence": block["confidence"],
-                    "bbox": [block["x1"], block["y1"], block["x2"], block["y2"]],
-                })
+            subqueries.append(
+                "SELECT timestamp AS ts, 1 AS mod_rank, id AS ref_id, 'ocr' AS modality, "
+                "NULL AS end_ts, text, scene_row_id, confidence, x1, y1, x2, y2, "
+                "NULL AS scene_id, NULL AS reason, NULL AS description, NULL AS frame_path, NULL AS phash "
+                "FROM ocr_blocks WHERE video_id = ? AND timestamp BETWEEN ? AND ?"
+            )
+            params.extend([vid, lo, hi_bound])
+        if "scene" in selected:
+            subqueries.append(
+                "SELECT timestamp AS ts, 2 AS mod_rank, id AS ref_id, 'scene' AS modality, "
+                "NULL AS end_ts, NULL AS text, NULL AS scene_row_id, NULL AS confidence, "
+                "NULL AS x1, NULL AS y1, NULL AS x2, NULL AS y2, "
+                "scene_id, reason, description, NULL AS frame_path, NULL AS phash "
+                "FROM scenes WHERE video_id = ? AND timestamp BETWEEN ? AND ?"
+            )
+            params.extend([vid, lo, hi_bound])
+        if "frame" in selected:
+            subqueries.append(
+                "SELECT timestamp AS ts, 3 AS mod_rank, id AS ref_id, 'frame' AS modality, "
+                "NULL AS end_ts, NULL AS text, NULL AS scene_row_id, NULL AS confidence, "
+                "NULL AS x1, NULL AS y1, NULL AS x2, NULL AS y2, "
+                "scene_id, reason, NULL AS description, frame_path, phash "
+                "FROM scenes WHERE video_id = ? AND timestamp BETWEEN ? AND ?"
+            )
+            params.extend([vid, lo, hi_bound])
 
-        if "scene" in selected or "frame" in selected:
-            scene_rows = conn.execute(
-                "SELECT id, scene_id, timestamp, frame_path, phash, reason, description "
-                "FROM scenes WHERE video_id = ? AND timestamp BETWEEN ? AND ? "
-                "ORDER BY timestamp, id",
-                (vid, lo, hi),
-            ).fetchall()
-            if "scene" in selected:
-                for scn in scene_rows:
-                    items.append({
-                        "modality": "scene",
-                        "timestamp": float(scn["timestamp"]),
-                        "ref_id": int(scn["id"]),
-                        "scene_id": int(scn["scene_id"]),
-                        "reason": scn["reason"],
-                        "description": scn["description"],
-                    })
-            if "frame" in selected:
-                for scn in scene_rows:
-                    fp = scn["frame_path"]
-                    items.append({
-                        "modality": "frame",
-                        "timestamp": float(scn["timestamp"]),
-                        "ref_id": int(scn["id"]),
-                        "scene_id": int(scn["scene_id"]),
-                        "reason": scn["reason"],
-                        "frame_path": fp,
-                        "phash": scn["phash"],
-                        "exists": bool(fp and Path(fp).is_file()),
-                    })
+        union_sql = " UNION ALL ".join(subqueries)
+        total_row = conn.execute(f"SELECT COUNT(*) AS n FROM ({union_sql})", params).fetchone()
+        total = int(total_row["n"]) if total_row else 0
+        if offset > total:
+            raise IndexError_(
+                f"cursor offset {offset} exceeds timeline length {total}",
+                code="index.cursor_stale",
+                fix="restart timeline pagination with `cursor=None`",
+            )
+        sql_rows = conn.execute(
+            f"SELECT * FROM ({union_sql}) ORDER BY ts ASC, mod_rank ASC, ref_id ASC LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
     finally:
         conn.close()
 
-    items.sort(
-        key=lambda item: (
-            float(item["timestamp"]),
-            _MODALITY_ORDER[item["modality"]],
-            int(item["ref_id"]),
-        )
-    )
-    total = len(items)
-    if offset > total:
-        raise IndexError_(
-            f"cursor offset {offset} exceeds timeline length {total}",
-            code="index.cursor_stale",
-            fix="restart timeline pagination with `cursor=None`",
-        )
-    page = items[offset : offset + limit]
+    max_item_chars = 16000
+    max_page_bytes = 32768
+    page: list[dict[str, Any]] = []
+    acc_bytes = 0
+    for r in sql_rows:
+        mod = r["modality"]
+        if mod == "transcript":
+            txt = str(r["text"] or "")
+            item_trunc = len(txt) > max_item_chars
+            if item_trunc:
+                txt = txt[:max_item_chars] + "... [truncated]"
+            ev_item: dict[str, Any] = {
+                "modality": "transcript",
+                "timestamp": float(r["ts"]),
+                "end_timestamp": float(r["end_ts"]),
+                "ref_id": int(r["ref_id"]),
+                "text": txt,
+                "source": snap.get("transcript_source"),
+            }
+            if item_trunc:
+                ev_item["text_truncated"] = True
+        elif mod == "ocr":
+            txt = str(r["text"] or "")
+            item_trunc = len(txt) > max_item_chars
+            if item_trunc:
+                txt = txt[:max_item_chars] + "... [truncated]"
+            ev_item = {
+                "modality": "ocr",
+                "timestamp": float(r["ts"]),
+                "ref_id": int(r["ref_id"]),
+                "scene_row_id": r["scene_row_id"],
+                "text": txt,
+                "confidence": r["confidence"],
+                "bbox": [r["x1"], r["y1"], r["x2"], r["y2"]],
+            }
+            if item_trunc:
+                ev_item["text_truncated"] = True
+        elif mod == "scene":
+            ev_item = {
+                "modality": "scene",
+                "timestamp": float(r["ts"]),
+                "ref_id": int(r["ref_id"]),
+                "scene_id": int(r["scene_id"]),
+                "reason": r["reason"],
+                "description": r["description"],
+            }
+        else:
+            fp = r["frame_path"]
+            ev_item = {
+                "modality": "frame",
+                "timestamp": float(r["ts"]),
+                "ref_id": int(r["ref_id"]),
+                "scene_id": int(r["scene_id"]),
+                "reason": r["reason"],
+                "frame_path": fp,
+                "phash": r["phash"],
+                "exists": bool(fp and Path(fp).is_file()),
+            }
+        item_bytes = len(json.dumps(ev_item, ensure_ascii=False).encode("utf-8"))
+        if page and (acc_bytes + item_bytes) > max_page_bytes:
+            break
+        page.append(ev_item)
+        acc_bytes += item_bytes
+
     next_offset = offset + len(page)
     has_more = next_offset < total
     next_cursor = (
-        _encode_cursor(video_id=row["id"], stamp=stamp, flt=flt, offset=next_offset)
+        _encode_cursor(video_id=snap["id"], stamp=stamp, flt=flt, offset=next_offset)
         if has_more
         else None
     )
@@ -464,8 +548,9 @@ def get_timeline(
     )
 
     return {
-        "video_id": row["id"],
-        "revision_id": row.get("revision_id"),
+        "video_id": snap["id"],
+        "revision_id": snap.get("revision_id"),
+        "index_generation": int(snap.get("index_generation") or 1),
         "freshness": freshness,
         "modalities": selected,
         "range": {"start": start, "end": end},
@@ -639,8 +724,8 @@ def summarize_video(
         })
 
     if detail == "brief" and len(sections) > 5:
-        stride = max(1, len(sections) // 5)
-        sections = sections[::stride][:5]
+        picked_idx = [round(i * (len(sections) - 1) / 4) for i in range(5)]
+        sections = [sections[i] for i in dict.fromkeys(picked_idx)]
 
     unestablished: list[str] = []
     if not segments:
@@ -898,7 +983,10 @@ def compare_videos(
             first = uniq[0]
             differences.append({
                 "aspect": "unique_content",
-                "summary": f"`{vid}` uniquely covers: {first['excerpt']}",
+                "summary": (
+                    f"In sampled indexed evidence, `{vid}` covers "
+                    f"(not observed in other compared indexes): {first['excerpt']}"
+                ),
                 "evidence": [{
                     "video_id": vid,
                     "timestamp": first["timestamp"],

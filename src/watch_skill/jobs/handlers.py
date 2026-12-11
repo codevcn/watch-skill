@@ -26,9 +26,8 @@ _STAGE_PROGRESS: dict[JobStage, float] = {
 
 def _watch_job(ctx: JobContext) -> tuple[str | None, str | None]:
     """Watch and index a source, checkpointing at every stage boundary."""
-    from watch_skill.index.store import index_watch_result
     from watch_skill.perceive.budget import parse_watch_times
-    from watch_skill.watch import watch
+    from watch_skill.watch import watch_and_index
 
     payload = ctx.payload
     ctx.checkpoint(JobStage.ACQUIRE, _STAGE_PROGRESS[JobStage.ACQUIRE])
@@ -49,7 +48,7 @@ def _watch_job(ctx: JobContext) -> tuple[str | None, str | None]:
         payload.get("start"), payload.get("end"), payload.get("timestamps")
     )
     try:
-        result = watch(
+        result = watch_and_index(
             payload["source"],
             start_seconds=start_seconds,
             end_seconds=end_seconds,
@@ -59,14 +58,14 @@ def _watch_job(ctx: JobContext) -> tuple[str | None, str | None]:
             transcript_only=bool(payload.get("transcript_only", False)),
             allow_cloud_stt=payload.get("cloud_stt"),
             on_progress=on_progress,
-            is_cancelled=ctx.is_cancelled,
+            is_cancelled=getattr(ctx, "is_cancelled", None),
+            before_index=lambda: ctx.checkpoint(JobStage.EMBED, _STAGE_PROGRESS[JobStage.EMBED]),
         )
     except PerceptionError as exc:
         if exc.code == "perceive.cancelled":
             raise JobCancelled(ctx.job.job_id) from exc
         raise
-    ctx.checkpoint(JobStage.EMBED, _STAGE_PROGRESS[JobStage.EMBED])
-    video_id = index_watch_result(result)
+    video_id = result.video_id
     ctx.checkpoint(JobStage.FINALIZE, _STAGE_PROGRESS[JobStage.FINALIZE])
     return video_id, "video_id"
 

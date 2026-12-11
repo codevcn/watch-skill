@@ -32,6 +32,7 @@ class WatchResult:
     work_dir: Path
     start_seconds: float | None = None
     end_seconds: float | None = None
+    video_id: str | None = None
 
     @property
     def focused(self) -> bool:
@@ -227,3 +228,74 @@ def watch(
         start_seconds=start_seconds,
         end_seconds=end_seconds,
     )
+
+
+def watch_and_index(
+    source: str,
+    start_seconds: float | None = None,
+    end_seconds: float | None = None,
+    max_frames: int | None = None,
+    frame_width: int | None = None,
+    cue_timestamps: list[float] | None = None,
+    transcript_only: bool = False,
+    run_ocr: bool | None = None,
+    allow_local_whisper: bool | None = None,
+    allow_cloud_stt: bool | None = None,
+    whisper_model: str | None = None,
+    word_timestamps: bool = False,
+    diarize: bool | None = None,
+    duration_cap: float | None = None,
+    out_dir: Path | None = None,
+    use_cache: bool = True,
+    on_progress: Callable[[str, float], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+    *,
+    index: bool = True,
+    describe_scenes: bool = True,
+    before_index: Callable[[], None] | None = None,
+) -> WatchResult:
+    """Canonical four-surface entrypoint: acquire -> perceive -> transcribe -> index.
+
+    Populates ``result.video_id`` when ``index=True`` while keeping :func:`watch`
+    available as the low-level single-shot primitive.
+    """
+    result = watch(
+        source,
+        start_seconds=start_seconds,
+        end_seconds=end_seconds,
+        max_frames=max_frames,
+        frame_width=frame_width,
+        cue_timestamps=cue_timestamps,
+        transcript_only=transcript_only,
+        run_ocr=run_ocr,
+        allow_local_whisper=allow_local_whisper,
+        allow_cloud_stt=allow_cloud_stt,
+        whisper_model=whisper_model,
+        word_timestamps=word_timestamps,
+        diarize=diarize,
+        duration_cap=duration_cap,
+        out_dir=out_dir,
+        use_cache=use_cache,
+        on_progress=on_progress,
+        cancel_event=cancel_event,
+        is_cancelled=is_cancelled,
+    )
+    if index:
+        if before_index is not None:
+            before_index()
+        elif on_progress is not None:
+            on_progress("indexing (search + embeddings + scene descriptions)", 0.9)
+        import watch_skill.index as idx_mod
+        import watch_skill.index.store as store_mod
+
+        store_fn = store_mod.index_watch_result
+        idx_fn = idx_mod.index_watch_result
+        index_fn = (
+            store_fn
+            if getattr(store_fn, "__module__", "") != "watch_skill.index.store"
+            else idx_fn
+        )
+        vid = index_fn(result) if describe_scenes else index_fn(result, describe_scenes=False)
+        result.video_id = vid
+    return result

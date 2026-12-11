@@ -63,8 +63,9 @@ def _persist_frames(result: WatchResult, video_id: str) -> tuple[Path, Path | No
         # dest (a retry); staging elsewhere means both read fine.
         copied: list[tuple[Any, Path]] = []
         for frame in result.perception.frames:
-            target = staging / frame.path.name
-            shutil.copy2(frame.path, target)
+            src_frame = Path(frame.path)
+            target = staging / src_frame.name
+            shutil.copy2(src_frame, target)
             copied.append((frame, target))
 
         # Swap: the window where dest is absent is a rename wide, not a copy.
@@ -112,6 +113,14 @@ def _rollback_frames(dest: Path, previous: Path | None) -> None:
         pass
 
 
+def bump_index_generation(conn: sqlite3.Connection, video_id: str) -> None:
+    """Advance monotonic per-video index generation when indexed artifacts mutate."""
+    conn.execute(
+        "UPDATE videos SET index_generation = COALESCE(index_generation, 1) + 1 WHERE id = ?",
+        (video_id,),
+    )
+
+
 def _insert_video(conn: sqlite3.Connection, result: WatchResult, video_id: str, frames_dir: Path) -> None:
     import json as _json  # noqa: PLC0415
 
@@ -140,6 +149,7 @@ def _insert_video(conn: sqlite3.Connection, result: WatchResult, video_id: str, 
             revision_id=excluded.revision_id,
             content_digest=excluded.content_digest,
             superseded_at=NULL,
+            index_generation=COALESCE(videos.index_generation, 1) + 1,
             last_analyzed_at=datetime('now')
         """,
         (
@@ -207,6 +217,7 @@ def set_scene_description(conn: sqlite3.Connection, scene_row_id: int, descripti
         return
     conn.execute("UPDATE scenes SET description = ? WHERE id = ?", (description, scene_row_id))
     _index_texts(conn, row["video_id"], [("scene", scene_row_id, row["timestamp"], description)])
+    bump_index_generation(conn, row["video_id"])
 
 
 def _index_texts(conn: sqlite3.Connection, video_id: str, items: list[tuple]) -> None:
@@ -445,6 +456,7 @@ def augment_video(video_id: str, perception: Any) -> int:
                         )
                         to_embed.append(("ocr", ocr_cur.lastrowid, frame.timestamp_seconds, block.text))
                 _index_texts(conn, video_id, to_embed)
+                bump_index_generation(conn, video_id)
                 return len(to_embed)
         finally:
             conn.close()

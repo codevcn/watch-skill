@@ -23,16 +23,17 @@ __all__ = [
     "get_timeline",
     "get_video_info",
     "summarize_video",
+    "watch_and_index",
     "watch_video",
 ]
 
 
 def __getattr__(name: str):
     """Lazy-export the core Python SDK entry points without eager native imports."""
-    if name == "watch_video":
-        from watch_skill.watch import watch
+    if name in {"watch_video", "watch_and_index"}:
+        from watch_skill.watch import watch_and_index
 
-        return watch
+        return watch_and_index
     if name in {
         "ask_video",
         "compare_videos",

@@ -167,7 +167,7 @@ def watch(
     from watch_skill.errors import WatchSkillError
     from watch_skill.perceive.budget import parse_watch_times
     from watch_skill.report import render_report
-    from watch_skill.watch import watch as run_watch
+    from watch_skill.watch import watch_and_index
 
     # `--detail` is claude-video's vocabulary. Accepting it means a migrating
     # user's existing commands run unchanged; each preset just sets the frame
@@ -206,7 +206,7 @@ def watch(
     # this one stays the wrapper it is supposed to be.
     try:
         start_seconds, end_seconds, cues = parse_watch_times(start, end, timestamps)
-        result = run_watch(
+        result = watch_and_index(
             source,
             start_seconds=start_seconds,
             end_seconds=end_seconds,
@@ -223,6 +223,7 @@ def watch(
             duration_cap=duration,
             out_dir=Path(out_dir) if out_dir else None,
             use_cache=not no_cache,
+            index=index,
         )
     except WatchSkillError as exc:
         if json_output:
@@ -240,13 +241,9 @@ def watch(
         print(json.dumps(exc.to_dict(), indent=2))
         raise typer.Exit(code=1) from None
 
-    video_id = None
-    if index and result.perception is not None:
-        from watch_skill.index import index_watch_result
-
-        video_id = index_watch_result(result)
-        if not json_output:
-            print(f"> **Indexed:** video_id `{video_id}` — follow up with `watch-skill ask {video_id} ...`\n")
+    video_id = result.video_id
+    if video_id is not None and not json_output:
+        print(f"> **Indexed:** video_id `{video_id}` — follow up with `watch-skill ask {video_id} ...`\n")
 
     if json_output:
         from watch_skill.surfaces.cli.envelope import (
@@ -269,11 +266,11 @@ def watch(
                 })
         if result.perception and result.perception.frames:
             for fr in result.perception.frames[:20]:
-                for ocr_item in fr.ocr_text:
+                for blk in fr.ocr_blocks:
                     evidence.append({
                         "type": "ocr",
-                        "timestamp": fr.timestamp,
-                        "text": ocr_item,
+                        "timestamp": fr.timestamp_seconds,
+                        "text": blk.text,
                     })
 
         env = OutputEnvelope(

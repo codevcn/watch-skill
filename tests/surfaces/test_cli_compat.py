@@ -128,6 +128,20 @@ def test_cli_v2_video_tools_json_parity(
 
     cmp_res = runner.invoke(app, ["compare", vid1, vid2, "--criteria", "duration", "--json"])
     assert cmp_res.exit_code == 0, cmp_res.output
+
+    # Canonical SDK watch_video automatically indexes and populates video_id.
+    assert r1.video_id == vid1
+    direct_info = watch_skill.get_video_info(r1.video_id)
+    assert direct_info["video_id"] == vid1
+
+    # CLI watch --json emits valid single-JSON envelope without corrupting Frame fields.
+    cli_w = runner.invoke(
+        app, ["watch", str(sample_video), "--no-ocr", "--no-whisper", "--max-frames", "2", "--json"]
+    )
+    assert cli_w.exit_code == 0, cli_w.output
+    cli_payload = json.loads(cli_w.stdout)
+    assert cli_payload["ok"] is True
+    assert cli_payload["video_id"]
     cmp_payload = json.loads(cmp_res.stdout)
     assert cmp_payload["data"]["video_ids"] == [vid1, vid2]
 
