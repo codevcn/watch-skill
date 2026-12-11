@@ -4,8 +4,9 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
-from watch_skill.errors import AcquisitionError
+from watch_skill.errors import AcquisitionError, WatchSkillError
 from watch_skill.health.binaries import require_binary
 
 
@@ -14,6 +15,9 @@ def ffmpeg_pull(
     dest: Path,
     duration_seconds: float | None = None,
     timeout: float = 3600.0,
+    *,
+    max_bytes: int | None = None,
+    lease: Any = None,
 ) -> Path:
     """Fetch a direct media URL or HLS/DASH manifest into a local mp4.
 
@@ -21,12 +25,19 @@ def ffmpeg_pull(
     which would otherwise download forever. Stream-copies when possible and
     falls back to transcoding only if the container rejects the codecs.
     """
+    from watch_skill.health.storage import current_download_budget  # noqa: PLC0415
+
+    ctx_max, ctx_lease = current_download_budget()
+    max_bytes = max_bytes if max_bytes is not None else ctx_max
+    lease = lease if lease is not None else ctx_lease
     ffmpeg = require_binary("ffmpeg")
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     base: list[str] = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y", "-i", url]
     if duration_seconds is not None:
         base += ["-t", f"{duration_seconds:.3f}"]
+    if max_bytes is not None and max_bytes > 0:
+        base += ["-fs", str(int(max_bytes))]
 
     copy_cmd = base + ["-c", "copy", "-movflags", "+faststart", str(dest)]
     result = subprocess.run(
@@ -41,10 +52,27 @@ def ffmpeg_pull(
             encoding="utf-8", errors="replace",
         )
     if result.returncode != 0 or not dest.is_file() or dest.stat().st_size == 0:
+        dest.unlink(missing_ok=True)
         raise AcquisitionError(
             "ffmpeg could not fetch the media URL",
             code="acquire.ffmpeg_pull_failed",
             fix="check the URL is reachable and actually points at media/a manifest",
             details={"url": url, "stderr_tail": result.stderr[-2000:]},
         )
+    size = dest.stat().st_size
+    if (max_bytes is not None and size > max_bytes) or lease is not None:
+        if max_bytes is not None and size > max_bytes:
+            dest.unlink(missing_ok=True)
+            raise WatchSkillError(
+                f"direct ffmpeg pull ({size} B) exceeded remaining storage quota ({max_bytes} B)",
+                code="storage.quota_exceeded",
+                fix="run `watch-skill clean --all` or raise WATCHSKILL_DATA_MAX_BYTES",
+                details={"url": url, "size": size, "max_bytes": max_bytes},
+            )
+        if lease is not None:
+            try:
+                lease.renew(planned_total_bytes=size)
+            except WatchSkillError:
+                dest.unlink(missing_ok=True)
+                raise
     return dest

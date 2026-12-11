@@ -555,3 +555,376 @@ def test_evict_indexed_videos_and_interrupted_tombstone_consistency(tmp_path: Pa
         conn_after.close()
 
 
+def test_r2_callsite_download_and_model_quota_enforcement(tmp_path: Path, monkeypatch) -> None:
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", "150000")
+    monkeypatch.setenv("WATCHSKILL_CACHE_MAX_BYTES", "150000")
+    monkeypatch.setenv("WATCHSKILL_MIN_FREE_BYTES", "0")
+    config.reset_settings()
+
+    # 1. Unknown-size HTTP download (cobalt stream without Content-Length) aborts mid-stream cleanly.
+    from watch_skill.acquire import cobalt, resolver
+
+    class _FakeStreamResp:
+        headers: dict[str, str] = {}
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def iter_bytes(self, _chunk: int = 65536):
+            for _ in range(10):
+                yield b"V" * 40000
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    monkeypatch.setenv("WATCHSKILL_COBALT_API_URL", "http://127.0.0.1:9999/api")
+    monkeypatch.setattr(cobalt, "_request_media_url", lambda _url: "http://127.0.0.1:9999/stream.mp4")
+    monkeypatch.setattr(cobalt.httpx, "stream", lambda *_a, **_kw: _FakeStreamResp())
+
+    # Force cobalt path directly with fallback ytdlp/direct failing so streaming enforcement runs.
+    monkeypatch.setattr(
+        resolver.ytdlp, "download",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            __import__("watch_skill.errors", fromlist=["AcquisitionError"]).AcquisitionError(
+                "skip ytdlp", code="acquire.ytdlp_failed", fix="fallback"
+            )
+        ),
+    )
+
+    with pytest.raises(WatchSkillError) as q_err:
+        resolver.acquire("https://example.com/watch?v=unknownsize", use_cache=True)
+    assert q_err.value.code == "storage.quota_exceeded"
+    # Partial file & temp cache dir must be cleaned up on quota failure.
+    cache_entries = list((data_dir / "cache").glob("*")) if (data_dir / "cache").is_dir() else []
+    assert cache_entries == []
+
+    # 2. Tracked write reservation avoids double-counting committed bytes on renew().
+    out_dir = data_dir / "cache" / "tracked_key"
+    out_dir.mkdir(parents=True)
+    with storage.reserve_storage(
+        estimated_bytes=80000, purpose="tracked_dl", tracked_paths=[out_dir]
+    ) as lease:
+        (out_dir / "part.bin").write_bytes(b"A" * 80000)
+        inv_after = lease.renew(planned_total_bytes=80000)
+        assert inv_after.active_reserved_bytes == 0
+        # Remaining headroom allows another 60KB, rejects 90KB.
+        with pytest.raises(WatchSkillError) as over_err:
+            storage.reserve_storage(estimated_bytes=90000, purpose="second_writer", auto_cleanup=False)
+        assert over_err.value.code == "storage.quota_exceeded"
+        (out_dir / "part.bin").unlink()
+
+    # 3. Uncached FastEmbed, RapidOCR, and Whisper model init refuse under tight quota before downloading.
+    from watch_skill.index import embeddings
+    from watch_skill.perceive import ocr as ocr_mod
+    from watch_skill.transcribe import local as local_tr
+
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", "500000")
+    config.reset_settings()
+    monkeypatch.setattr(embeddings, "_models", {})
+    monkeypatch.setattr(embeddings, "_unavailable", False)
+    monkeypatch.setattr(embeddings, "_locally_cached", set())
+    with pytest.raises(WatchSkillError) as emb_q:
+        # Simulate local cache miss falling through to model download reservation
+
+        class _BoomOnce:
+            calls = 0
+
+            def __init__(self, *a, **kw):
+                self.__class__.calls += 1
+                if kw.get("local_files_only"):
+                    raise RuntimeError("not cached")
+                raise AssertionError("network download should have been blocked by storage quota!")
+
+        import fastembed  # noqa: PLC0415
+
+        monkeypatch.setattr(fastembed, "TextEmbedding", _BoomOnce)
+        embeddings._get_model(embeddings.MODEL_NAME)
+    assert emb_q.value.code == "storage.quota_exceeded"
+
+    monkeypatch.setattr(ocr_mod, "_engines", {})
+    with pytest.raises(WatchSkillError) as ocr_q:
+        ocr_mod._build_engine("default")
+    assert ocr_q.value.code == "storage.quota_exceeded"
+
+    monkeypatch.setenv("WATCHSKILL_WHISPER_DEVICE", "cpu")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "empty_home"))
+    with pytest.raises(WatchSkillError) as wh_q:
+        local_tr.transcribe_local(tmp_path / "dummy.wav", model_size="tiny")
+    assert wh_q.value.code == "storage.quota_exceeded"
+
+
+def test_r2_lease_heartbeat_long_ttl_fail_closed_and_continuous_protection(
+    tmp_path: Path, monkeypatch
+) -> None:
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("WATCHSKILL_CACHE_MAX_BYTES", "100")
+    monkeypatch.setenv("WATCHSKILL_MIN_FREE_BYTES", "0")
+    config.reset_settings()
+
+    from watch_skill.acquire.cache import cache_key
+    from watch_skill.index.db import connect as idx_connect
+
+    # 1. Lease with ttl=0.25s survives 0.9s active run via heartbeat renewal while PID is alive.
+    src_url = "https://example.com/heartbeat.mp4"
+    cdir = data_dir / "cache" / cache_key(src_url)
+    cdir.mkdir(parents=True)
+    (cdir / "entry.json").write_text("{}", encoding="utf-8")
+    (cdir / "media.mp4").write_bytes(b"H" * 1000)
+
+    with storage.reserve_storage(
+        estimated_bytes=200, purpose="long_op", protected_refs=[src_url], ttl_seconds=0.25
+    ) as lease:
+        time.sleep(0.9)
+        active = storage._read_active_leases(data_dir, reap_stale=True)
+        assert any(a["lease_id"] == lease.lease_id for a in active)
+        rep = clean.clean_cache(all_entries=True, dry_run=False)
+        assert str(cdir) in rep.kept
+        assert (cdir / "media.mp4").is_file()
+
+    # 2. Dead-PID abandoned lease is reaped cleanly.
+    dead_lease = storage._leases_dir(data_dir) / "lease_dead.json"
+    dead_lease.write_text(
+        json.dumps({"lease_id": "lease_dead", "pid": 99999999, "reserved_bytes": 500, "expires_at": time.time() - 10}),
+        encoding="utf-8",
+    )
+    assert storage._read_active_leases(data_dir, reap_stale=True) == []
+    assert not dead_lease.exists()
+
+    # 3. Corrupt unreadable lease JSON fails closed conservatively.
+    bad_lease = storage._leases_dir(data_dir) / "lease_corrupt.json"
+    bad_lease.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(WatchSkillError) as bad_q:
+        storage.reserve_storage(estimated_bytes=10, purpose="fail_closed", auto_cleanup=False)
+    assert bad_q.value.code == "storage.quota_exceeded"
+    bad_lease.unlink()
+
+    # 4. artifact_read_lease protects indexed video against evict_indexed_videos & clean_orphan_frames.
+    fdir = data_dir / "frames" / "vid_reading"
+    fdir.mkdir(parents=True)
+    (fdir / "frame_0000.jpg").write_bytes(b"R" * 1500)
+    conn = idx_connect()
+    with conn:
+        conn.execute(
+            "INSERT INTO videos (id, source, title, duration_seconds, frames_dir, created_at) "
+            "VALUES ('vid_reading', 'read.mp4', 'Reading', 5.0, ?, '2026-01-01 00:00:00')",
+            (str(fdir),),
+        )
+    conn.close()
+
+    with storage.artifact_read_lease(["vid_reading"], purpose="ask_video"):
+        ev = clean.evict_indexed_videos(target_bytes=500, dry_run=False, yes=True)
+        assert "vid_reading" not in ev.removed
+        assert "vid_reading" in ev.kept
+        assert (fdir / "frame_0000.jpg").is_file()
+
+    # 5. watch_and_index protects cache & work artifacts continuously across watch -> index handoff.
+    from watch_skill.acquire import AcquireResult
+    from watch_skill.acquire.sources import SourceKind
+    from watch_skill.perceive.types import Frame, PerceptionResult, VideoMetadata
+    from watch_skill.transcribe.types import Transcript
+    from watch_skill.watch import WatchResult, watch_and_index
+
+    src_handoff = "https://example.com/handoff.mp4"
+    hkey = cache_key(src_handoff)
+    hcdir = data_dir / "cache" / hkey
+    hcdir.mkdir(parents=True, exist_ok=True)
+    (hcdir / "entry.json").write_text("{}", encoding="utf-8")
+    (hcdir / "media.mp4").write_bytes(b"H" * 1000)
+
+    work_hand = tmp_path / "work_hand"
+    work_hand.mkdir()
+    hframe = work_hand / "hf0.jpg"
+    hframe.write_bytes(b"F" * 300)
+    fake_meta = VideoMetadata(
+        duration_seconds=4.0, width=320, height=180, fps=10.0, codec="h264", has_audio=False, size_bytes=1000
+    )
+    fake_res = WatchResult(
+        acquisition=AcquireResult(
+            source=src_handoff, kind=SourceKind.DIRECT_URL, video_path=hcdir / "media.mp4", acquirer="cache"
+        ),
+        metadata=fake_meta,
+        perception=PerceptionResult(
+            source=src_handoff,
+            metadata=fake_meta,
+            frames=[Frame(index=0, timestamp_seconds=1.0, path=hframe, scene_id=0, phash="0", reason="scene-start")],
+            scene_count=1,
+            candidate_count=1,
+            deduped_count=0,
+            engine="uniform",
+        ),
+        transcript=Transcript(segments=[], source="none"),
+        work_dir=work_hand,
+    )
+    monkeypatch.setattr("watch_skill.watch.watch", lambda *_a, **_kw: fake_res)
+    clean_ran: list[clean.CleanReport] = []
+
+    def _run_clean_between_stages() -> None:
+        rep_between = clean.clean_cache(all_entries=True, dry_run=False)
+        clean_ran.append(rep_between)
+        assert (hcdir / "media.mp4").is_file()
+
+    wres = watch_and_index(src_handoff, before_index=_run_clean_between_stages, describe_scenes=False)
+    assert wres.video_id
+    assert len(clean_ran) == 1
+    assert str(hcdir) in clean_ran[0].kept
+
+    # 6. Two concurrent subprocess writers racing near quota: second rejects cleanly with storage.quota_exceeded.
+    q_dir = tmp_path / "race_data"
+    q_dir.mkdir()
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(q_dir))
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", "12000")
+    config.reset_settings()
+    r_flag = tmp_path / "p1_ready.flag"
+    g_flag = tmp_path / "p1_go.flag"
+    p1_code = (
+        "import time\nfrom pathlib import Path\nfrom watch_skill import config\n"
+        "from watch_skill.health.storage import reserve_storage\n"
+        "config.reset_settings()\n"
+        "with reserve_storage(estimated_bytes=8000, purpose='dl_worker_1'):\n"
+        f"    Path({str(r_flag)!r}).write_text('1')\n"
+        f"    while not Path({str(g_flag)!r}).exists():\n"
+        "        time.sleep(0.05)\n"
+    )
+    p2_code = (
+        "import sys\nfrom watch_skill import config\nfrom watch_skill.errors import WatchSkillError\n"
+        "from watch_skill.health.storage import reserve_storage\n"
+        "config.reset_settings()\n"
+        "try:\n"
+        "    with reserve_storage(estimated_bytes=8000, purpose='idx_worker_2', auto_cleanup=False):\n"
+        "        sys.exit(1)\n"
+        "except WatchSkillError as exc:\n"
+        "    sys.exit(0 if exc.code == 'storage.quota_exceeded' else 2)\n"
+    )
+    env_r = os.environ.copy()
+    env_r["WATCHSKILL_DATA_DIR"] = str(q_dir)
+    env_r["WATCHSKILL_DATA_MAX_BYTES"] = "12000"
+    env_r["WATCHSKILL_MIN_FREE_BYTES"] = "0"
+    proc1 = subprocess.Popen([sys.executable, "-c", p1_code], env=env_r)
+    try:
+        dl = time.monotonic() + 10.0
+        while not r_flag.exists() and time.monotonic() < dl:
+            assert proc1.poll() is None
+            time.sleep(0.05)
+        assert r_flag.exists()
+        proc2 = subprocess.run([sys.executable, "-c", p2_code], env=env_r, timeout=10, check=False)
+        assert proc2.returncode == 0
+        g_flag.write_text("go")
+        assert proc1.wait(timeout=10) == 0
+    finally:
+        g_flag.write_text("go")
+        if proc1.poll() is None:
+            proc1.kill()
+            proc1.wait(timeout=5)
+
+
+def test_r2_dry_run_wal_shm_invariance_ancestor_junction_and_crash_recovery(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import hashlib
+
+    from watch_skill.acquire import AcquireResult
+    from watch_skill.acquire.sources import SourceKind
+    from watch_skill.index.db import connect as idx_connect
+    from watch_skill.index.store import _persist_frames, _rollback_frames
+    from watch_skill.perceive.types import Frame, PerceptionResult, VideoMetadata
+    from watch_skill.transcribe.types import Transcript
+    from watch_skill.watch import WatchResult
+
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("WATCHSKILL_CACHE_MAX_BYTES", "100")
+    config.reset_settings()
+
+    # 1. Live WAL + SHM with uncheckpointed writes must remain byte-for-byte identical after dry-run.
+    fdir = data_dir / "frames" / "vid_wal"
+    fdir.mkdir(parents=True)
+    (fdir / "frame_0000.jpg").write_bytes(b"W" * 1500)
+    conn = idx_connect()
+    conn.execute(
+        "INSERT INTO videos (id, source, title, duration_seconds, frames_dir) "
+        "VALUES ('vid_wal', 'wal.mp4', 'WAL', 10.0, ?)",
+        (str(fdir),),
+    )
+    conn.commit()
+    (data_dir / "cache" / "oldcache").mkdir(parents=True)
+    (data_dir / "cache" / "oldcache" / "m.bin").write_bytes(b"X" * 1000)
+
+    def _snapshot_tree(root: Path) -> dict[str, tuple[int, str]]:
+        out: dict[str, tuple[int, str]] = {}
+        for p in sorted(root.rglob("*")):
+            if p.is_file():
+                out[str(p.relative_to(root))] = (p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest())
+        return out
+
+    snap_before = _snapshot_tree(data_dir)
+    try:
+        clean.clean_all(dry_run=True)
+        clean.clean_orphan_frames(dry_run=True)
+        clean.clean_legacy(dry_run=True)
+        clean.evict_indexed_videos(target_bytes=500, dry_run=True)
+        snap_after = _snapshot_tree(data_dir)
+    finally:
+        conn.close()
+    assert snap_after == snap_before
+
+    # 2. Real deletion failure (open OS file handle on Windows) reports honestly in failed & actual_reclaimed_bytes.
+    locked_dir = data_dir / "cache" / "really_locked"
+    locked_dir.mkdir(parents=True)
+    locked_file = locked_dir / "in_use.bin"
+    locked_file.write_bytes(b"L" * 2048)
+    with locked_file.open("rb"):
+        if sys.platform == "win32":
+            rep_locked = clean.clean_cache(all_entries=True, dry_run=False)
+            assert str(locked_dir) in rep_locked.failed or str(locked_dir) not in rep_locked.removed
+            assert rep_locked.actual_reclaimed_bytes < 2048
+
+    # 3. Ancestor symlink/junction refusers protect external directories even if root itself is mounted via junction.
+    ext_secret = tmp_path / "ext_secret"
+    ext_secret.mkdir()
+    (ext_secret / "keep.txt").write_text("safe", encoding="utf-8")
+    mounted = tmp_path / "mounted_data_dir"
+    ok_link = False
+    if sys.platform == "win32":
+        p = subprocess.run(["cmd", "/c", "mklink", "/J", str(mounted), str(ext_secret)], capture_output=True, check=False)
+        ok_link = p.returncode == 0
+    if ok_link:
+        monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(mounted))
+        config.reset_settings()
+        ok_m, _ = storage.validate_managed_path(mounted, mounted / "cache" / "item")
+        assert ok_m is False
+        assert (ext_secret / "keep.txt").exists()
+        monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(data_dir))
+        config.reset_settings()
+
+    # 4. Interrupted re-index frame swap rollback keeps prior committed frames & DB consistent (0 dangling refs).
+    work_new = tmp_path / "work_new"
+    work_new.mkdir()
+    new_frame = work_new / "new_0000.jpg"
+    new_frame.write_bytes(b"N" * 500)
+    src_file = tmp_path / "swap.mp4"
+    src_file.write_bytes(b"swapbytes")
+    meta = VideoMetadata(duration_seconds=5.0, width=320, height=180, fps=10.0, codec="h264", has_audio=False, size_bytes=9)
+    res_swap = WatchResult(
+        acquisition=AcquireResult(source=str(src_file), kind=SourceKind.LOCAL_FILE, video_path=src_file, acquirer="local"),
+        metadata=meta,
+        perception=PerceptionResult(
+            source=str(src_file), metadata=meta,
+            frames=[Frame(index=0, timestamp_seconds=1.0, path=new_frame, scene_id=0, phash="0", reason="scene-start")],
+            scene_count=1, candidate_count=1, deduped_count=0, engine="uniform",
+        ),
+        transcript=Transcript(segments=[], source="none"),
+        work_dir=tmp_path,
+    )
+    dest_dir, previous_dir = _persist_frames(res_swap, "vid_wal")
+    assert (dest_dir / "new_0000.jpg").is_file()
+    _rollback_frames(dest_dir, previous_dir)
+    assert (fdir / "frame_0000.jpg").is_file()
+    assert not (fdir / "new_0000.jpg").exists()
+
+

@@ -534,6 +534,8 @@ def render_viewer_html(video_id_or_source: str) -> tuple[str, str]:
     one renderer, so the shared artifact and the in-conversation view can
     never drift apart.
     """
+    from watch_skill.health.storage import artifact_read_lease  # noqa: PLC0415
+
     video = get_video(video_id_or_source)
     if video is None:
         raise IndexError_(
@@ -541,29 +543,33 @@ def render_viewer_html(video_id_or_source: str) -> tuple[str, str]:
             code="index.video_not_found",
             fix="run watch_video on it first, or list_videos()",
         )
-    conn = connect()
-    try:
-        scenes = [dict(r) for r in conn.execute(
-            "SELECT timestamp, frame_path, description FROM scenes "
-            "WHERE video_id = ? ORDER BY timestamp", (video["id"],)).fetchall()]
-        segments = [dict(r) for r in conn.execute(
-            "SELECT start, end, text, words_json FROM segments WHERE video_id = ? ORDER BY start",
-            (video["id"],)).fetchall()]
-        ocr = [dict(r) for r in conn.execute(
-            "SELECT timestamp, text FROM ocr_blocks WHERE video_id = ? ORDER BY timestamp",
-            (video["id"],)).fetchall()]
-        answers = [dict(r) for r in conn.execute(
-            "SELECT question, answer_json FROM answers WHERE video_id = ? ORDER BY id",
-            (video["id"],)).fetchall()]
-    finally:
-        conn.close()
+    read_refs = [video["id"]]
+    if video.get("frames_dir"):
+        read_refs.append(Path(str(video["frames_dir"])).name)
+    with artifact_read_lease(read_refs, purpose="viewer"):
+        conn = connect()
+        try:
+            scenes = [dict(r) for r in conn.execute(
+                "SELECT timestamp, frame_path, description FROM scenes "
+                "WHERE video_id = ? ORDER BY timestamp", (video["id"],)).fetchall()]
+            segments = [dict(r) for r in conn.execute(
+                "SELECT start, end, text, words_json FROM segments WHERE video_id = ? ORDER BY start",
+                (video["id"],)).fetchall()]
+            ocr = [dict(r) for r in conn.execute(
+                "SELECT timestamp, text FROM ocr_blocks WHERE video_id = ? ORDER BY timestamp",
+                (video["id"],)).fetchall()]
+            answers = [dict(r) for r in conn.execute(
+                "SELECT question, answer_json FROM answers WHERE video_id = ? ORDER BY id",
+                (video["id"],)).fetchall()]
+        finally:
+            conn.close()
 
-    title = video.get("title") or video["source"]
-    marks, cards = _frames_html(scenes)
-    answers_html = _answers_html(answers)
-    seconds = float(video.get("duration_seconds") or 0.0)
-    duration = format_time(seconds)
-    n_frames = sum(1 for s in scenes if _thumb_data_uri(s["frame_path"]))
+        title = video.get("title") or video["source"]
+        marks, cards = _frames_html(scenes)
+        answers_html = _answers_html(answers)
+        seconds = float(video.get("duration_seconds") or 0.0)
+        duration = format_time(seconds)
+        n_frames = sum(1 for s in scenes if _thumb_data_uri(s["frame_path"]))
     n_words = sum(len(s["text"].split()) for s in segments)
     ticks = _ticks_html(seconds)
     logo_svg = (

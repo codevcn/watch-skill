@@ -175,10 +175,12 @@ def dense_resample(
 
             dur = float(video.get("duration_seconds") or 0.0)
             esc_end = min(dur, center + half) if dur > 0.0 else (center + half)
+            est_esc_bytes = max(4096, int(frame_budget) * 65536)
             with reserve_storage(
-                estimated_bytes=0,
+                estimated_bytes=est_esc_bytes,
                 purpose="answer_escalation",
                 protected_refs=[video["id"], work.name],
+                tracked_paths=[work],
             ):
                 perception = perceive(
                     acq.video_path, work,
@@ -192,9 +194,17 @@ def dense_resample(
                 )
                 new_items += augment_video(video["id"], perception)
         except WatchSkillError as exc:
+            import shutil  # noqa: PLC0415
+
+            shutil.rmtree(work, ignore_errors=True)
             print(f"[watch-skill] escalation resample failed ({exc.code})", file=sys.stderr)
             _record_window(frame_budget, time.monotonic() - window_started)
             continue
+        except BaseException:
+            import shutil  # noqa: PLC0415
+
+            shutil.rmtree(work, ignore_errors=True)
+            raise
         # Indexing the recovered evidence is part of what a window costs, so
         # it is measured with it — otherwise the model under-predicts and the
         # next window overruns by exactly the embedding time.

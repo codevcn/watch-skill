@@ -9,12 +9,14 @@ import shutil
 import sqlite3
 import stat
 import sys
+import tempfile
 import threading
 import time
 import uuid
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -38,6 +40,23 @@ _LEGACY_DATA_ENTRIES = frozenset({
 _THREAD_LOCK_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.RLock] = {}
 _PROCESS_LOCK_DEPTH = threading.local()
+_DOWNLOAD_BUDGET_CTX: ContextVar[tuple[int | None, Any]] = ContextVar(
+    "watch_skill_download_budget", default=(None, None)
+)
+
+
+@contextmanager
+def download_budget_scope(max_bytes: int | None, lease: Any) -> Iterator[None]:
+    """Bind active download byte cap and lease without altering positional call signatures."""
+    token = _DOWNLOAD_BUDGET_CTX.set((max_bytes, lease))
+    try:
+        yield
+    finally:
+        _DOWNLOAD_BUDGET_CTX.reset(token)
+
+
+def current_download_budget() -> tuple[int | None, Any]:
+    return _DOWNLOAD_BUDGET_CTX.get()
 
 
 @dataclass
@@ -78,6 +97,72 @@ def is_symlink_or_junction(path: Path) -> bool:
     reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     attrs = getattr(st, "st_file_attributes", 0)
     return bool(attrs & reparse)
+
+
+def _is_macos_system_link(path: Path) -> bool:
+    if sys.platform != "darwin":
+        return False
+    return str(path) in {"/var", "/tmp", "/etc"}
+
+
+def validate_managed_path(root: Path, target: Path | None = None) -> tuple[bool, str]:
+    """Validate that ``root``, all existing ancestors of ``root``, and ``target`` contain no symlinks/junctions."""
+    # Check ancestor chain from filesystem anchor down to root.
+    chain_to_root = [root, *root.parents]
+    for ancestor in reversed(chain_to_root):
+        if ancestor == ancestor.parent:
+            continue
+        if _is_macos_system_link(ancestor):
+            continue
+        if is_symlink_or_junction(ancestor):
+            return False, f"refused symlink/junction in managed root or ancestor: {ancestor}"
+
+    if target is None:
+        return True, ""
+
+    try:
+        abs_root = Path(os.path.abspath(root))
+        abs_target = Path(os.path.abspath(target))
+        rel = abs_target.relative_to(abs_root)
+    except ValueError:
+        return False, f"target {target} escapes managed root {root}"
+
+    cur = abs_root
+    for part in rel.parts:
+        cur = cur / part
+        if is_symlink_or_junction(cur):
+            return False, f"refused symlink/junction path component: {cur}"
+
+    # Verify resolved path remains inside resolved root (catches subtle reparse indirections).
+    try:
+        res_root = abs_root.resolve(strict=False)
+        res_target = abs_target.resolve(strict=False)
+        res_target.relative_to(res_root)
+    except (OSError, ValueError):
+        return False, f"resolved target {target} escapes resolved managed root {root}"
+
+    return True, ""
+
+
+@contextmanager
+def readonly_sqlite_snapshot(db_path: Path) -> Iterator[sqlite3.Connection | None]:
+    """Open an isolated read-only snapshot copy outside ``<data_dir>`` so dry-run never touches DB/WAL/SHM."""
+    if not db_path.is_file() or is_symlink_or_junction(db_path):
+        yield None
+        return
+    with tempfile.TemporaryDirectory(prefix="ws-ro-snap-") as tmp_dir:
+        snap_dir = Path(tmp_dir)
+        for suffix in ("", "-wal", "-shm"):
+            src = Path(f"{db_path}{suffix}")
+            if src.is_file() and not is_symlink_or_junction(src):
+                shutil.copy2(src, snap_dir / src.name)
+        snap_db = snap_dir / db_path.name
+        conn = sqlite3.connect(f"file:{snap_db.as_posix()}?mode=ro", uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()
 
 
 def safe_dir_bytes_checked(path: Path) -> tuple[int, bool, list[str]]:
@@ -180,43 +265,67 @@ def _remove_tree_no_follow(root: Path) -> tuple[bool, list[str]]:
     return not root.exists(), errors
 
 
-def atomic_delete_dir(target: Path) -> tuple[bool, int]:
+def atomic_delete_dir(target: Path, *, managed_root: Path | None = None) -> tuple[bool, int]:
     """Safely remove ``target`` via atomic rename to ``.deleting.<uuid>``.
 
     Returns ``(deleted_completely, actual_bytes_reclaimed)``. Refuses to follow
-    or delete targets of symlinks or Windows junctions, and verifies remaining
-    disk bytes instead of claiming full removal on partial failure.
+    or delete targets of symlinks/Windows junctions (including root/ancestors),
+    and reports reclaimed bytes conservatively whenever before/after inventory is
+    incomplete or deletion leaves files behind.
     """
+    ok, _ = validate_managed_path(managed_root or target.parent, target)
+    if not ok:
+        return False, 0
     if not target.exists():
         return False, 0
-    if is_symlink_or_junction(target):
-        return False, 0
-    size_before = safe_dir_bytes(target)
+    size_before, inc_before, _ = safe_dir_bytes_checked(target)
     tombstone = target.parent / f"{_DELETING_PREFIX}{uuid.uuid4().hex[:10]}"
     try:
         os.replace(target, tombstone)
     except OSError:
         deleted, _ = _remove_tree_no_follow(target)
-        remaining = safe_dir_bytes(target) if target.exists() else 0
-        return deleted and not target.exists(), max(0, size_before - remaining)
+        if not target.exists():
+            return (not inc_before) and deleted, 0 if inc_before else size_before
+        remaining, inc_after, _ = safe_dir_bytes_checked(target)
+        if inc_before or inc_after:
+            return False, 0
+        return False, max(0, size_before - remaining)
     deleted, _ = _remove_tree_no_follow(tombstone)
-    remaining = safe_dir_bytes(tombstone) if tombstone.exists() else 0
-    return deleted and not tombstone.exists(), max(0, size_before - remaining)
+    if not tombstone.exists():
+        return (not inc_before) and deleted, 0 if inc_before else size_before
+    remaining, inc_after, _ = safe_dir_bytes_checked(tombstone)
+    if inc_before or inc_after:
+        return False, 0
+    return False, max(0, size_before - remaining)
 
 
-def recover_incomplete_deletions(data_dir: Path | None = None, *, dry_run: bool = False) -> tuple[int, int]:
+def recover_incomplete_deletions_checked(
+    data_dir: Path | None = None, *, dry_run: bool = False
+) -> tuple[int, int, list[str], list[str]]:
     """Resume interrupted ``.deleting.*`` tombstones inside ``data_dir``.
 
-    Returns ``(tombstones_count_or_removed, bytes_reclaimable_or_reclaimed)``.
+    Returns ``(tombstones_count_or_removed, bytes_reclaimable_or_reclaimed, failed, warnings)``.
     """
     root = data_dir or get_settings().data_dir
-    if not root.is_dir() or is_symlink_or_junction(root):
-        return 0, 0
+    failed: list[str] = []
+    warnings: list[str] = []
+    ok, reason = validate_managed_path(root)
+    if not ok:
+        warnings.append(reason)
+        return 0, 0, [str(root)], warnings
+    if not root.is_dir():
+        return 0, 0, failed, warnings
+
     count = 0
     reclaimed = 0
     scan_roots = [root, root / "cache", root / "frames", root / "tmp"]
     for parent in scan_roots:
-        if not parent.is_dir() or is_symlink_or_junction(parent):
+        p_ok, p_reason = validate_managed_path(root, parent)
+        if not p_ok:
+            warnings.append(p_reason)
+            failed.append(str(parent))
+            continue
+        if not parent.is_dir():
             continue
         try:
             with os.scandir(parent) as it:
@@ -224,31 +333,65 @@ def recover_incomplete_deletions(data_dir: Path | None = None, *, dry_run: bool 
                     if not entry.name.startswith(_DELETING_PREFIX):
                         continue
                     ep = Path(entry.path)
-                    if is_symlink_or_junction(ep):
+                    ep_ok, ep_reason = validate_managed_path(root, ep)
+                    if not ep_ok:
+                        warnings.append(ep_reason)
+                        failed.append(str(ep))
                         continue
                     is_dir = entry.is_dir(follow_symlinks=False)
-                    sz = safe_dir_bytes(ep) if is_dir else (entry.stat(follow_symlinks=False).st_size if entry.is_file(follow_symlinks=False) else 0)
+                    if is_dir:
+                        sz, inc_before, errs = safe_dir_bytes_checked(ep)
+                        if inc_before:
+                            warnings.extend(errs[:2])
+                    elif entry.is_file(follow_symlinks=False):
+                        try:
+                            sz, inc_before = entry.stat(follow_symlinks=False).st_size, False
+                        except OSError as exc:
+                            sz, inc_before = 0, True
+                            warnings.append(f"{ep}: {exc}")
+                    else:
+                        sz, inc_before = 0, False
+
                     if dry_run:
                         count += 1
                         reclaimed += sz
                         continue
+
                     if is_dir:
-                        _remove_tree_no_follow(ep)
-                        remaining = safe_dir_bytes(ep) if ep.exists() else 0
-                        freed = max(0, sz - remaining)
+                        deleted_ok, _ = _remove_tree_no_follow(ep)
+                        if not ep.exists():
+                            count += 1
+                            reclaimed += 0 if inc_before else sz
+                        else:
+                            remaining, inc_after, _ = safe_dir_bytes_checked(ep)
+                            failed.append(str(ep))
+                            warnings.append(f"tombstone removal incomplete: {ep}")
+                            if not inc_before and not inc_after and deleted_ok is False:
+                                reclaimed += max(0, sz - remaining)
                     else:
                         try:
                             ep.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        remaining = 0 if not ep.exists() else sz
-                        freed = max(0, sz - remaining)
-                    if not ep.exists() or freed > 0:
-                        count += 1
-                        reclaimed += freed
-        except OSError:
+                        except OSError as exc:
+                            failed.append(str(ep))
+                            warnings.append(f"{ep}: {exc}")
+                            continue
+                        if not ep.exists():
+                            count += 1
+                            reclaimed += 0 if inc_before else sz
+        except OSError as exc:
+            failed.append(str(parent))
+            warnings.append(f"{parent}: {exc}")
             continue
-    return count, reclaimed
+    return count, reclaimed, failed, warnings
+
+
+def recover_incomplete_deletions(data_dir: Path | None = None, *, dry_run: bool = False) -> tuple[int, int]:
+    """Resume interrupted ``.deleting.*`` tombstones inside ``data_dir``.
+
+    Returns ``(tombstones_count_or_removed, bytes_reclaimable_or_reclaimed)``.
+    """
+    cnt, rec, _, _ = recover_incomplete_deletions_checked(data_dir, dry_run=dry_run)
+    return cnt, rec
 
 
 def _acquire_file_lock(fd: int) -> bool:
@@ -367,48 +510,78 @@ def _pid_is_alive(pid: int) -> bool:
         return False
 
 
-def _read_active_leases(
+def _read_active_leases_checked(
     data_dir: Path | None = None, *, reap_stale: bool = False
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool, list[str]]:
     ldir = _leases_dir(data_dir)
-    if not ldir.is_dir() or is_symlink_or_junction(ldir):
-        return []
+    if is_symlink_or_junction(ldir):
+        return [], False, [f"refused symlink/junction leases dir: {ldir}"]
+    if not ldir.is_dir():
+        return [], True, []
     now = time.time()
     active: list[dict[str, Any]] = []
+    read_ok = True
+    errors: list[str] = []
     try:
         with os.scandir(ldir) as it:
             for entry in it:
-                if not entry.name.endswith(".json") or is_symlink_or_junction(Path(entry.path)):
+                if not entry.name.endswith(".json"):
                     continue
                 ep = Path(entry.path)
+                if is_symlink_or_junction(ep):
+                    read_ok = False
+                    errors.append(f"refused symlink/junction lease: {ep}")
+                    continue
                 try:
                     data = json.loads(ep.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    if reap_stale:
-                        ep.unlink(missing_ok=True)
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError) as exc:
+                    read_ok = False
+                    errors.append(f"unreadable lease {ep.name}: {exc}")
                     continue
                 if not isinstance(data, dict):
-                    if reap_stale:
-                        ep.unlink(missing_ok=True)
+                    read_ok = False
+                    errors.append(f"invalid lease payload in {ep.name}")
                     continue
-                expires_at = float(data.get("expires_at") or 0.0)
-                pid = int(data.get("pid") or 0)
-                if expires_at <= now or not _pid_is_alive(pid):
+                try:
+                    expires_at = float(data.get("expires_at") or 0.0)
+                    pid = int(data.get("pid") or 0)
+                except (TypeError, ValueError) as exc:
+                    read_ok = False
+                    errors.append(f"corrupt lease metadata in {ep.name}: {exc}")
+                    continue
+                alive = _pid_is_alive(pid)
+                has_heartbeat = bool(data.get("heartbeat"))
+                # Dead owner -> abandoned -> reap safely.
+                # Alive owner -> keep alive if TTL has not elapsed OR if lease carries active heartbeat.
+                if not alive or (expires_at <= now and not has_heartbeat):
                     if reap_stale:
-                        ep.unlink(missing_ok=True)
+                        try:
+                            ep.unlink(missing_ok=True)
+                        except OSError as exc:
+                            read_ok = False
+                            errors.append(f"failed to reap stale lease {ep.name}: {exc}")
                     continue
                 data["_path"] = str(ep)
                 active.append(data)
-    except OSError:
-        pass
+    except OSError as exc:
+        return active, False, [f"failed scanning leases dir {ldir}: {exc}"]
+    return active, read_ok, errors
+
+
+def _read_active_leases(
+    data_dir: Path | None = None, *, reap_stale: bool = False
+) -> list[dict[str, Any]]:
+    active, _, _ = _read_active_leases_checked(data_dir, reap_stale=reap_stale)
     return active
 
 
 def active_job_guards() -> tuple[set[str], set[str], bool]:
-    """Inspect existing jobs.db (read-only) and active storage leases.
+    """Inspect existing jobs.db (zero-mutation snapshot) and active storage leases.
 
-    Returns ``(protected_refs, protected_cache_keys, jobs_readable)``.
-    Does NOT create ``jobs.db`` if absent.
+    Returns ``(protected_refs, protected_cache_keys, guards_readable)``.
+    Does NOT create or modify ``jobs.db`` or its WAL/SHM files.
     """
     from watch_skill.acquire.cache import cache_key  # noqa: PLC0415
     from watch_skill.jobs.db import jobs_path  # noqa: PLC0415
@@ -416,7 +589,8 @@ def active_job_guards() -> tuple[set[str], set[str], bool]:
     protected_refs: set[str] = set()
     protected_keys: set[str] = set()
 
-    for lease in _read_active_leases(reap_stale=False):
+    leases, leases_ok, _ = _read_active_leases_checked(reap_stale=False)
+    for lease in leases:
         for ref in lease.get("protected_refs") or []:
             if isinstance(ref, str) and ref.strip():
                 protected_refs.add(ref)
@@ -424,39 +598,35 @@ def active_job_guards() -> tuple[set[str], set[str], bool]:
 
     db_file = jobs_path()
     if not db_file.is_file():
-        return protected_refs, protected_keys, True
+        return protected_refs, protected_keys, leases_ok
 
     try:
-        conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-    except sqlite3.Error:
+        with readonly_sqlite_snapshot(db_file) as conn:
+            if conn is None:
+                return protected_refs, protected_keys, False
+            rows = conn.execute(
+                "SELECT job_id, result_ref, payload_json FROM jobs "
+                "WHERE state IN ('queued','running','cancelling')"
+            ).fetchall()
+            for row in rows:
+                protected_refs.add(str(row["job_id"]))
+                if row["result_ref"]:
+                    protected_refs.add(str(row["result_ref"]))
+                try:
+                    payload = json.loads(row["payload_json"] or "{}")
+                except json.JSONDecodeError:
+                    payload = {}
+                src = payload.get("source")
+                if isinstance(src, str) and src.strip():
+                    protected_keys.add(cache_key(src))
+                    protected_refs.add(src)
+                for src_item in payload.get("sources", []) or []:
+                    if isinstance(src_item, str) and src_item.strip():
+                        protected_keys.add(cache_key(src_item))
+                        protected_refs.add(src_item)
+            return protected_refs, protected_keys, leases_ok
+    except (sqlite3.Error, OSError):
         return protected_refs, protected_keys, False
-    try:
-        rows = conn.execute(
-            "SELECT job_id, result_ref, payload_json FROM jobs "
-            "WHERE state IN ('queued','running','cancelling')"
-        ).fetchall()
-        for row in rows:
-            protected_refs.add(str(row["job_id"]))
-            if row["result_ref"]:
-                protected_refs.add(str(row["result_ref"]))
-            try:
-                payload = json.loads(row["payload_json"] or "{}")
-            except json.JSONDecodeError:
-                payload = {}
-            src = payload.get("source")
-            if isinstance(src, str) and src.strip():
-                protected_keys.add(cache_key(src))
-                protected_refs.add(src)
-            for src_item in payload.get("sources", []) or []:
-                if isinstance(src_item, str) and src_item.strip():
-                    protected_keys.add(cache_key(src_item))
-                    protected_refs.add(src_item)
-        return protected_refs, protected_keys, True
-    except sqlite3.Error:
-        return protected_refs, protected_keys, False
-    finally:
-        conn.close()
 
 
 def collect_storage_inventory(*, include_reservations: bool = True) -> StorageInventory:
@@ -540,9 +710,13 @@ def collect_storage_inventory(*, include_reservations: bool = True) -> StorageIn
 
     active_reserved = 0
     if include_reservations:
+        leases, leases_ok, lease_errs = _read_active_leases_checked(root, reap_stale=False)
+        if not leases_ok:
+            incomplete = True
+            errors.extend(lease_errs)
         active_reserved = sum(
             max(0, int(lease.get("reserved_bytes") or 0))
-            for lease in _read_active_leases(root, reap_stale=False)
+            for lease in leases
         )
 
     probe = root if root.exists() else root.parent
@@ -583,6 +757,35 @@ def collect_storage_inventory(*, include_reservations: bool = True) -> StorageIn
     )
 
 
+def _tracked_disk_bytes(paths: tuple[Path, ...]) -> tuple[int, bool, list[str]]:
+    total = 0
+    inc = False
+    errs: list[str] = []
+    for p in paths:
+        if not p.exists():
+            continue
+        b, p_inc, p_errs = safe_dir_bytes_checked(p)
+        total += b
+        if p_inc:
+            inc = True
+            errs.extend(p_errs)
+    return total, inc, errs
+
+
+def _heartbeat_worker(
+    res_ref: weakref.ref[StorageReservation], stop_event: threading.Event, interval: float
+) -> None:
+    while not stop_event.wait(interval):
+        res = res_ref()
+        if res is None or res._released:
+            return
+        try:
+            res.heartbeat()
+        except Exception:  # noqa: BLE001
+            # Do not crash background thread; explicit renew/reserve fails closed if broken.
+            pass
+
+
 class StorageReservation:
     """Context-managed cross-process storage reservation backed by an on-disk lease."""
 
@@ -595,6 +798,9 @@ class StorageReservation:
         reserved_bytes: int,
         inventory: StorageInventory,
         ttl_seconds: float,
+        tracked_paths: tuple[Path, ...] = (),
+        planned_total_bytes: int | None = None,
+        enable_heartbeat: bool = True,
     ) -> None:
         self._lease_path = lease_path
         self.lease_id = lease_id
@@ -602,8 +808,24 @@ class StorageReservation:
         self.reserved_bytes = reserved_bytes
         self.inventory = inventory
         self._ttl_seconds = ttl_seconds
+        self._tracked_paths = tuple(tracked_paths)
+        self._planned_total_bytes = planned_total_bytes if planned_total_bytes is not None else reserved_bytes
         self._released = False
-        self._finalizer = weakref.finalize(self, _unlink_lease_quietly, lease_path)
+        self._hb_stop = threading.Event()
+        self._hb_thread: threading.Thread | None = None
+        self._finalizer = weakref.finalize(
+            self, _cleanup_lease_and_heartbeat, lease_path, self._hb_stop
+        )
+        if enable_heartbeat and ttl_seconds > 0:
+            interval = max(0.05, min(30.0, float(ttl_seconds) / 3.0))
+            t = threading.Thread(
+                target=_heartbeat_worker,
+                args=(weakref.ref(self), self._hb_stop, interval),
+                name=f"ws-lease-{lease_id}",
+                daemon=True,
+            )
+            self._hb_thread = t
+            t.start()
 
     def __enter__(self) -> StorageReservation:
         return self
@@ -615,14 +837,52 @@ class StorageReservation:
         if self._released:
             return
         self._released = True
+        self._hb_stop.set()
         self._finalizer.detach()
         _unlink_lease_quietly(self._lease_path)
+
+    def remaining_budget(self, inv: StorageInventory | None = None) -> int | None:
+        """Bytes still available before quota or volume free-space ceiling; None if uncapped."""
+        settings = get_settings()
+        cur = inv or self.inventory
+        caps: list[int] = []
+        if settings.data_max_bytes > 0:
+            caps.append(max(0, int(settings.data_max_bytes) - int(cur.total_bytes) - int(cur.active_reserved_bytes)))
+        if settings.min_free_bytes > 0:
+            caps.append(max(0, int(cur.volume_free_bytes) - int(settings.min_free_bytes) - int(cur.active_reserved_bytes)))
+        return min(caps) if caps else None
+
+    def heartbeat(self) -> None:
+        """Refresh lease TTL/heartbeat_at while alive without relaxing quota checks."""
+        if self._released or not self._lease_path.is_file():
+            return
+        with storage_lock(timeout=5.0):
+            if self._released or not self._lease_path.is_file():
+                return
+            try:
+                existing = json.loads(self._lease_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return
+            now = time.time()
+            existing["heartbeat"] = True
+            existing["heartbeat_at"] = now
+            existing["expires_at"] = now + self._ttl_seconds
+            _write_lease_atomic(self._lease_path, existing)
+
+    def check_additional_write(self, next_chunk_bytes: int) -> StorageInventory:
+        """Verify writing ``next_chunk_bytes`` on top of current committed bytes fits quota."""
+        return self.renew(
+            estimated_bytes=max(0, int(next_chunk_bytes)),
+            tracked_override=False,
+        )
 
     def renew(
         self,
         *,
         estimated_bytes: int | None = None,
+        planned_total_bytes: int | None = None,
         ttl_seconds: float | None = None,
+        tracked_override: bool = True,
     ) -> StorageInventory:
         if self._released:
             raise WatchSkillError(
@@ -630,24 +890,76 @@ class StorageReservation:
                 code="storage.lease_released",
                 fix="acquire a fresh storage reservation before writing more data",
             )
-        ttl = self._ttl_seconds if ttl_seconds is None else max(1.0, float(ttl_seconds))
-        new_bytes = self.reserved_bytes if estimated_bytes is None else max(0, int(estimated_bytes))
+        ttl = self._ttl_seconds if ttl_seconds is None else max(0.1, float(ttl_seconds))
         with storage_lock():
-            existing = json.loads(self._lease_path.read_text(encoding="utf-8")) if self._lease_path.is_file() else {}
             inv = collect_storage_inventory(include_reservations=False)
+            leases, leases_ok, lease_errs = _read_active_leases_checked(
+                Path(inv.data_dir), reap_stale=True
+            )
+            if inv.incomplete or not leases_ok:
+                errs = [*inv.inventory_errors, *lease_errs][:3]
+                raise WatchSkillError(
+                    f"storage inventory incomplete for {self.purpose}: {'; '.join(errs)}",
+                    code="storage.quota_exceeded",
+                    fix="check permissions/leases inside WATCHSKILL_DATA_DIR before continuing writes",
+                    details={"purpose": self.purpose, "inventory": inv.to_dict()},
+                )
+
+            existing = {}
+            if self._lease_path.is_file():
+                try:
+                    existing = json.loads(self._lease_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise WatchSkillError(
+                        f"failed to read storage lease ({self.lease_id}): {exc}",
+                        code="storage.quota_exceeded",
+                        fix="retry operation with a fresh reservation",
+                    ) from exc
+
             other_reserved = sum(
                 max(0, int(lease.get("reserved_bytes") or 0))
-                for lease in _read_active_leases(Path(inv.data_dir), reap_stale=True)
+                for lease in leases
                 if lease.get("lease_id") != self.lease_id
             )
-            inv.active_reserved_bytes = other_reserved
+
+            if planned_total_bytes is not None:
+                planned = max(0, int(planned_total_bytes))
+                self._planned_total_bytes = planned
+                tracked_on_disk, t_inc, t_errs = _tracked_disk_bytes(self._tracked_paths)
+                if t_inc:
+                    raise WatchSkillError(
+                        f"tracked write path unreadable for {self.purpose}: {'; '.join(t_errs[:3])}",
+                        code="storage.quota_exceeded",
+                        fix="check permissions inside WATCHSKILL_DATA_DIR",
+                    )
+                new_bytes = max(0, planned - tracked_on_disk)
+            elif estimated_bytes is not None:
+                req = max(0, int(estimated_bytes))
+                if tracked_override and self._tracked_paths:
+                    tracked_on_disk, t_inc, t_errs = _tracked_disk_bytes(self._tracked_paths)
+                    if t_inc:
+                        raise WatchSkillError(
+                            f"tracked write path unreadable for {self.purpose}: {'; '.join(t_errs[:3])}",
+                            code="storage.quota_exceeded",
+                            fix="check permissions inside WATCHSKILL_DATA_DIR",
+                        )
+                    new_bytes = max(0, req - tracked_on_disk)
+                else:
+                    new_bytes = req
+            else:
+                new_bytes = self.reserved_bytes
+
+            inv.active_reserved_bytes = other_reserved + new_bytes
             _enforce_headroom(inv, new_bytes, other_reserved, self.purpose)
+            now = time.time()
             existing.update({
                 "lease_id": self.lease_id,
                 "pid": os.getpid(),
                 "purpose": self.purpose,
                 "reserved_bytes": new_bytes,
-                "expires_at": time.time() + ttl,
+                "heartbeat": True,
+                "heartbeat_at": now,
+                "expires_at": now + ttl,
             })
             _write_lease_atomic(self._lease_path, existing)
             self.reserved_bytes = new_bytes
@@ -657,6 +969,11 @@ class StorageReservation:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.inventory, name)
+
+
+def _cleanup_lease_and_heartbeat(lease_path: Path, stop_event: threading.Event) -> None:
+    stop_event.set()
+    _unlink_lease_quietly(lease_path)
 
 
 def _unlink_lease_quietly(lease_path: Path) -> None:
@@ -709,7 +1026,9 @@ def reserve_storage(
     purpose: str = "operation",
     auto_cleanup: bool = True,
     protected_refs: tuple[str, ...] | list[str] = (),
+    tracked_paths: tuple[Path, ...] | list[Path] = (),
     ttl_seconds: float = _DEFAULT_LEASE_TTL,
+    enable_heartbeat: bool = True,
 ) -> StorageReservation:
     """Enforce headroom + ``data_max_bytes`` and record a cross-process lease under lock.
 
@@ -720,11 +1039,19 @@ def reserve_storage(
     context manager (or call ``.release()``) when the operation completes.
     """
     settings = get_settings()
+    ok_root, reason_root = validate_managed_path(settings.data_dir)
+    if not ok_root:
+        raise WatchSkillError(
+            reason_root,
+            code="storage.quota_exceeded",
+            fix="configure WATCHSKILL_DATA_DIR to a non-symlink/non-junction directory",
+        )
     need = max(0, int(estimated_bytes))
-    ttl = max(1.0, float(ttl_seconds))
+    ttl = max(0.1, float(ttl_seconds))
+    tracked = tuple(tracked_paths)
 
     with storage_lock():
-        _read_active_leases(settings.data_dir, reap_stale=True)
+        _read_active_leases_checked(settings.data_dir, reap_stale=True)
         inv = collect_storage_inventory(include_reservations=True)
         other_reserved = inv.active_reserved_bytes
 
@@ -772,6 +1099,8 @@ def reserve_storage(
                 "purpose": purpose,
                 "reserved_bytes": need,
                 "protected_refs": [r for r in protected_refs if isinstance(r, str) and r.strip()],
+                "heartbeat": bool(enable_heartbeat),
+                "heartbeat_at": now,
                 "created_at": now,
                 "expires_at": now + ttl,
             },
@@ -784,4 +1113,77 @@ def reserve_storage(
             reserved_bytes=need,
             inventory=inv,
             ttl_seconds=ttl,
+            tracked_paths=tracked,
+            planned_total_bytes=need,
+            enable_heartbeat=enable_heartbeat,
         )
+
+
+@contextmanager
+def artifact_read_lease(
+    protected_refs: tuple[str, ...] | list[str],
+    *,
+    purpose: str = "read",
+    ttl_seconds: float = _DEFAULT_LEASE_TTL,
+) -> Iterator[None]:
+    """Hold a lightweight active-PID protection lease while reading artifacts."""
+    refs = [r for r in protected_refs if isinstance(r, str) and r.strip()]
+    settings = get_settings()
+    if not refs or not settings.data_dir.is_dir():
+        yield
+        return
+    ok_root, _ = validate_managed_path(settings.data_dir)
+    if not ok_root:
+        yield
+        return
+
+    lease_id = f"read_{uuid.uuid4().hex[:12]}"
+    lease_path = _leases_dir(settings.data_dir) / f"{lease_id}.json"
+    stop_ev = threading.Event()
+    ttl = max(1.0, float(ttl_seconds))
+    now = time.time()
+    try:
+        with storage_lock(timeout=10.0):
+            _write_lease_atomic(
+                lease_path,
+                {
+                    "lease_id": lease_id,
+                    "pid": os.getpid(),
+                    "purpose": purpose,
+                    "reserved_bytes": 0,
+                    "protected_refs": refs,
+                    "heartbeat": True,
+                    "heartbeat_at": now,
+                    "created_at": now,
+                    "expires_at": now + ttl,
+                },
+            )
+    except WatchSkillError:
+        yield
+        return
+
+    def _keepalive() -> None:
+        interval = max(0.1, min(30.0, ttl / 3.0))
+        while not stop_ev.wait(interval):
+            if not lease_path.is_file():
+                return
+            try:
+                with storage_lock(timeout=2.0):
+                    if not lease_path.is_file():
+                        return
+                    payload = json.loads(lease_path.read_text(encoding="utf-8"))
+                    t_now = time.time()
+                    payload["heartbeat"] = True
+                    payload["heartbeat_at"] = t_now
+                    payload["expires_at"] = t_now + ttl
+                    _write_lease_atomic(lease_path, payload)
+            except Exception:  # noqa: BLE001
+                pass
+
+    hb = threading.Thread(target=_keepalive, daemon=True, name=f"ws-rlease-{lease_id}")
+    hb.start()
+    try:
+        yield
+    finally:
+        stop_ev.set()
+        _unlink_lease_quietly(lease_path)

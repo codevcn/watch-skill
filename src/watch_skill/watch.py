@@ -167,63 +167,76 @@ def watch(
         cue_timestamps = discover_cues(acq.video_path, metadata.duration_seconds)
 
     progress("extracting frames (scenes, dedup, OCR)", 0.35)
+    from watch_skill.config import get_settings  # noqa: PLC0415
     from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
 
+    settings = get_settings()
+    frame_est_cnt = max(1, min(int(max_frames or settings.frame_cap), int(settings.frame_cap)))
+    frame_est_bytes = 0 if transcript_only else frame_est_cnt * 32768
+    audio_est_bytes = int(min(max(0.0, metadata.duration_seconds), 3600.0) * 16000) if metadata.has_audio else 0
+    est_watch_bytes = max(1024, frame_est_bytes + audio_est_bytes)
+
     with reserve_storage(
-        estimated_bytes=0,
+        estimated_bytes=est_watch_bytes,
         purpose="watch",
         protected_refs=[source, work_dir.name],
+        tracked_paths=[work_dir],
     ):
-        perception: PerceptionResult | None = None
-        if not transcript_only and acq.video_path is not None:
-            perception = perceive(
+        try:
+            perception: PerceptionResult | None = None
+            if not transcript_only and acq.video_path is not None:
+                perception = perceive(
+                    acq.video_path,
+                    work_dir / "frames",
+                    source_label=source,
+                    start_seconds=start_seconds,
+                    end_seconds=end_seconds,
+                    max_frames=max_frames,
+                    frame_width=frame_width,
+                    cue_timestamps=cue_timestamps,
+                    strict_cues=explicit_cues,
+                    run_ocr=run_ocr,
+                    ocr_lang=acq.info.get("language"),  # auto: Arabic video -> Arabic OCR
+                    metadata=metadata,
+                    cancel_event=cancel_event,
+                    is_cancelled=is_cancelled,
+                )
+
+            if (cancel_event is not None and cancel_event.is_set()) or (
+                is_cancelled is not None and is_cancelled()
+            ):
+                raise PerceptionError(
+                    "watch cancelled before transcription",
+                    code="perceive.cancelled",
+                    fix="retry watch_video if cancellation was unintentional",
+                )
+            progress("transcribing (captions -> local whisper)", 0.7)
+            transcript = get_transcript(
                 acq.video_path,
-                work_dir / "frames",
-                source_label=source,
+                work_dir,
+                subtitle_path=acq.subtitle_path,
+                has_audio=metadata.has_audio,
+                allow_local=allow_local_whisper,
+                allow_cloud=allow_cloud_stt,
+                whisper_model=whisper_model,
                 start_seconds=start_seconds,
                 end_seconds=end_seconds,
-                max_frames=max_frames,
-                frame_width=frame_width,
-                cue_timestamps=cue_timestamps,
-                strict_cues=explicit_cues,
-                run_ocr=run_ocr,
-                ocr_lang=acq.info.get("language"),  # auto: Arabic video -> Arabic OCR
-                metadata=metadata,
-                cancel_event=cancel_event,
-                is_cancelled=is_cancelled,
+                word_timestamps=word_timestamps,
             )
+            if start_seconds is not None or end_seconds is not None:
+                transcript = transcript.filter_range(start_seconds, end_seconds)
 
-        if (cancel_event is not None and cancel_event.is_set()) or (
-            is_cancelled is not None and is_cancelled()
-        ):
-            raise PerceptionError(
-                "watch cancelled before transcription",
-                code="perceive.cancelled",
-                fix="retry watch_video if cancellation was unintentional",
-            )
-        progress("transcribing (captions -> local whisper)", 0.7)
-        transcript = get_transcript(
-            acq.video_path,
-            work_dir,
-            subtitle_path=acq.subtitle_path,
-            has_audio=metadata.has_audio,
-            allow_local=allow_local_whisper,
-            allow_cloud=allow_cloud_stt,
-            whisper_model=whisper_model,
-            start_seconds=start_seconds,
-            end_seconds=end_seconds,
-            word_timestamps=word_timestamps,
-        )
-        if start_seconds is not None or end_seconds is not None:
-            transcript = transcript.filter_range(start_seconds, end_seconds)
+            do_diarize = settings.diarization_enabled if diarize is None else diarize
+            if do_diarize and transcript and acq.video_path is not None:
+                from watch_skill.transcribe.diarize import diarize_transcript
 
-        from watch_skill.config import get_settings
+                transcript = diarize_transcript(transcript, acq.video_path, work_dir)
+        except BaseException:
+            if out_dir is None:
+                import shutil  # noqa: PLC0415
 
-        do_diarize = get_settings().diarization_enabled if diarize is None else diarize
-        if do_diarize and transcript and acq.video_path is not None:
-            from watch_skill.transcribe.diarize import diarize_transcript
-
-            transcript = diarize_transcript(transcript, acq.video_path, work_dir)
+                shutil.rmtree(work_dir, ignore_errors=True)
+            raise
 
     return WatchResult(
         acquisition=acq,
@@ -266,42 +279,56 @@ def watch_and_index(
     Populates ``result.video_id`` when ``index=True`` while keeping :func:`watch`
     available as the low-level single-shot primitive.
     """
-    result = watch(
-        source,
-        start_seconds=start_seconds,
-        end_seconds=end_seconds,
-        max_frames=max_frames,
-        frame_width=frame_width,
-        cue_timestamps=cue_timestamps,
-        transcript_only=transcript_only,
-        run_ocr=run_ocr,
-        allow_local_whisper=allow_local_whisper,
-        allow_cloud_stt=allow_cloud_stt,
-        whisper_model=whisper_model,
-        word_timestamps=word_timestamps,
-        diarize=diarize,
-        duration_cap=duration_cap,
-        out_dir=out_dir,
-        use_cache=use_cache,
-        on_progress=on_progress,
-        cancel_event=cancel_event,
-        is_cancelled=is_cancelled,
-    )
-    if index:
-        if before_index is not None:
-            before_index()
-        elif on_progress is not None:
-            on_progress("indexing (search + embeddings + scene descriptions)", 0.9)
-        import watch_skill.index as idx_mod
-        import watch_skill.index.store as store_mod
+    from watch_skill.acquire import cache  # noqa: PLC0415
+    from watch_skill.health.storage import artifact_read_lease  # noqa: PLC0415
 
-        store_fn = store_mod.index_watch_result
-        idx_fn = idx_mod.index_watch_result
-        index_fn = (
-            store_fn
-            if getattr(store_fn, "__module__", "") != "watch_skill.index.store"
-            else idx_fn
+    # Hold one continuous lifecycle protection lease across acquisition -> perception -> index_commit
+    # so concurrent `clean` cannot evict cache/work_dir artifacts during the watch->index handoff.
+    lifecycle_refs = [source, cache.cache_key(source)]
+    if out_dir is not None:
+        lifecycle_refs.append(Path(out_dir).resolve().name)
+
+    with artifact_read_lease(lifecycle_refs, purpose="watch_and_index"):
+        result = watch(
+            source,
+            start_seconds=start_seconds,
+            end_seconds=end_seconds,
+            max_frames=max_frames,
+            frame_width=frame_width,
+            cue_timestamps=cue_timestamps,
+            transcript_only=transcript_only,
+            run_ocr=run_ocr,
+            allow_local_whisper=allow_local_whisper,
+            allow_cloud_stt=allow_cloud_stt,
+            whisper_model=whisper_model,
+            word_timestamps=word_timestamps,
+            diarize=diarize,
+            duration_cap=duration_cap,
+            out_dir=out_dir,
+            use_cache=use_cache,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+            is_cancelled=is_cancelled,
         )
-        vid = index_fn(result) if describe_scenes else index_fn(result, describe_scenes=False)
-        result.video_id = vid
-    return result
+        if index:
+            wd = getattr(result, "work_dir", None)
+            work_ref = wd.name if wd else ""
+            idx_refs = [r for r in (*lifecycle_refs, work_ref) if r]
+            with artifact_read_lease(idx_refs, purpose="watch_and_index_commit"):
+                if before_index is not None:
+                    before_index()
+                elif on_progress is not None:
+                    on_progress("indexing (search + embeddings + scene descriptions)", 0.9)
+                import watch_skill.index as idx_mod
+                import watch_skill.index.store as store_mod
+
+                store_fn = store_mod.index_watch_result
+                idx_fn = idx_mod.index_watch_result
+                index_fn = (
+                    store_fn
+                    if getattr(store_fn, "__module__", "") != "watch_skill.index.store"
+                    else idx_fn
+                )
+                vid = index_fn(result) if describe_scenes else index_fn(result, describe_scenes=False)
+                result.video_id = vid
+        return result

@@ -11,8 +11,20 @@ import subprocess
 import sys
 from pathlib import Path
 
-from watch_skill.errors import TranscriptionError
+from watch_skill.errors import TranscriptionError, WatchSkillError
 from watch_skill.transcribe.types import Segment, Transcript, Word
+
+_WHISPER_MODEL_BYTES: dict[str, int] = {
+    "tiny": 80 * 1024 * 1024,
+    "tiny.en": 80 * 1024 * 1024,
+    "base": 150 * 1024 * 1024,
+    "base.en": 150 * 1024 * 1024,
+    "small": 500 * 1024 * 1024,
+    "small.en": 500 * 1024 * 1024,
+    "medium": 1500 * 1024 * 1024,
+    "medium.en": 1500 * 1024 * 1024,
+    "large-v3": 3000 * 1024 * 1024,
+}
 
 # (min free RAM GiB, model). Whisper CT2 int8 sizes are roughly: tiny 0.1 GB,
 # base 0.15 GB, small 0.5 GB, medium 1.5 GB, large-v3 3 GB — headroom included.
@@ -148,7 +160,24 @@ def transcribe_local(
             f"[watch-skill] local whisper: model={size} device={device} ({compute})…",
             file=sys.stderr,
         )
-        model = WhisperModel(size, device=device, compute_type=compute)
+        from contextlib import nullcontext  # noqa: PLC0415
+
+        from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
+        from watch_skill.policy import Channel, guard_egress  # noqa: PLC0415
+
+        hf_hub = Path.home() / ".cache" / "huggingface" / "hub"
+        local_model_dir = Path(size)
+        is_cached = local_model_dir.is_dir() or (hf_hub / f"models--Systran--faster-whisper-{size}").is_dir()
+        if not is_cached:
+            guard_egress(Channel.SOURCE)
+        est_whisper_bytes = 0 if is_cached else _WHISPER_MODEL_BYTES.get(size, 150 * 1024 * 1024)
+        res_ctx = (
+            reserve_storage(estimated_bytes=est_whisper_bytes, purpose="whisper_model_download")
+            if est_whisper_bytes > 0
+            else nullcontext()
+        )
+        with res_ctx:
+            model = WhisperModel(size, device=device, compute_type=compute)
         raw_segments, _info = model.transcribe(
             str(audio_path),
             language=language,
@@ -177,6 +206,12 @@ def transcribe_local(
     device = pick_device()
     try:
         segments = attempt(device)
+    except WatchSkillError as exc:
+        if exc.code == "storage.quota_exceeded":
+            raise
+        if isinstance(exc, TranscriptionError):
+            raise
+        raise
     except Exception as exc:
         # A visible NVIDIA GPU and a working CTranslate2 CUDA path are
         # different claims, and `has_cuda_gpu` can only check the first. On a

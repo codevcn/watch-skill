@@ -17,10 +17,12 @@ from watch_skill.health.storage import (
     atomic_delete_dir,
     collect_storage_inventory,
     is_symlink_or_junction,
-    recover_incomplete_deletions,
+    readonly_sqlite_snapshot,
+    recover_incomplete_deletions_checked,
     safe_dir_bytes,
     safe_dir_bytes_checked,
     storage_lock,
+    validate_managed_path,
 )
 
 
@@ -55,16 +57,22 @@ def _maybe_lock(dry_run: bool):
     return nullcontext() if dry_run else storage_lock()
 
 
-def _remove(directory: Path, report: CleanReport, dry_run: bool) -> int:
-    if is_symlink_or_junction(directory):
-        report.kept.append(f"{directory} (skipped: symlink/junction)")
-        report.warnings.append(f"skipped symlink/junction {directory}")
+def _remove(directory: Path, report: CleanReport, dry_run: bool, *, managed_root: Path | None = None) -> int:
+    root = managed_root or directory.parent
+    ok_path, reason_path = validate_managed_path(root, directory)
+    if not ok_path:
+        report.kept.append(f"{directory} (skipped: {reason_path})")
+        report.warnings.append(reason_path)
         return 0
     is_dir = directory.is_dir()
     if is_dir:
         est_size, inc, errs = safe_dir_bytes_checked(directory)
         if inc:
             report.warnings.extend(errs[:3])
+            if not dry_run:
+                report.failed.append(str(directory))
+                report.kept.append(f"{directory} (skipped: incomplete inventory)")
+                return 0
     elif directory.is_file():
         try:
             est_size = directory.stat().st_size
@@ -111,13 +119,18 @@ def clean_cache(all_entries: bool = False, dry_run: bool = False) -> CleanReport
 
     report = CleanReport()
     with _maybe_lock(dry_run):
+        root = get_settings().data_dir
         cache_dir = get_settings().cache_dir
-        if not cache_dir.is_dir() or is_symlink_or_junction(cache_dir):
+        ok_root, reason_root = validate_managed_path(root, cache_dir)
+        if not ok_root:
+            report.warnings.append(reason_root)
+            return report
+        if not cache_dir.is_dir():
             return report
 
         _, protected_keys, jobs_ok = active_job_guards()
         if not jobs_ok:
-            report.warnings.append("jobs.db unreadable; keeping all cache entries conservatively")
+            report.warnings.append("jobs/leases unreadable; keeping all cache entries conservatively")
 
         protected_bytes = 0
         entries: list[tuple[float, Path, int]] = []
@@ -128,8 +141,10 @@ def clean_cache(all_entries: bool = False, dry_run: bool = False) -> CleanReport
                 report.kept.append(f"{d} (skipped: symlink/junction)")
                 report.warnings.append(f"skipped symlink/junction {d}")
                 continue
-            size = safe_dir_bytes(d)
-            if not jobs_ok or d.name in protected_keys:
+            size, inc, errs = safe_dir_bytes_checked(d)
+            if inc:
+                report.warnings.extend(errs[:2])
+            if not jobs_ok or inc or d.name in protected_keys:
                 report.kept.append(str(d))
                 protected_bytes += size
                 continue
@@ -140,7 +155,7 @@ def clean_cache(all_entries: bool = False, dry_run: bool = False) -> CleanReport
         entries.sort(key=lambda item: item[0])  # oldest first
         if all_entries:
             for _, entry, _ in entries:
-                _remove(entry, report, dry_run)
+                _remove(entry, report, dry_run, managed_root=root)
             if protected_bytes > 0:
                 cap = get_settings().cache_max_bytes
                 if cap >= 0 and protected_bytes > cap:
@@ -156,7 +171,7 @@ def clean_cache(all_entries: bool = False, dry_run: bool = False) -> CleanReport
             if total <= cap:
                 report.kept.append(str(entry))
                 continue
-            reclaimed = _remove(entry, report, dry_run)
+            reclaimed = _remove(entry, report, dry_run, managed_root=root)
             total -= size if dry_run else reclaimed
         if total > cap:
             report.cap_reached = False
@@ -173,12 +188,17 @@ def clean_orphan_frames(dry_run: bool = False) -> CleanReport:
     report = CleanReport()
     settings = get_settings()
     with _maybe_lock(dry_run):
-        frames_root = settings.data_dir / "frames"
-        if not frames_root.is_dir() or is_symlink_or_junction(frames_root):
+        root = settings.data_dir
+        frames_root = root / "frames"
+        ok_root, reason_root = validate_managed_path(root, frames_root)
+        if not ok_root:
+            report.warnings.append(reason_root)
+            return report
+        if not frames_root.is_dir():
             return report
         protected_refs, _, jobs_ok = active_job_guards()
         if not jobs_ok:
-            report.warnings.append("jobs.db unreadable; refusing destructive orphan sweep")
+            report.warnings.append("jobs/leases unreadable; refusing destructive orphan sweep")
             return report
 
         if dry_run:
@@ -187,13 +207,12 @@ def clean_orphan_frames(dry_run: bool = False) -> CleanReport:
                 known: set[str] = set()
             else:
                 try:
-                    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-                    conn.row_factory = sqlite3.Row
-                    try:
+                    with readonly_sqlite_snapshot(db_path) as conn:
+                        if conn is None:
+                            report.warnings.append("index.db unreadable in dry-run; refusing speculative orphan listing")
+                            return report
                         known = {str(r["id"]) for r in conn.execute("SELECT id FROM videos")}
-                    finally:
-                        conn.close()
-                except sqlite3.Error:
+                except (sqlite3.Error, OSError):
                     report.warnings.append("index.db unreadable in dry-run; refusing speculative orphan listing")
                     return report
         else:
@@ -213,7 +232,7 @@ def clean_orphan_frames(dry_run: bool = False) -> CleanReport:
             if directory.name in known or directory.name in protected_refs:
                 report.kept.append(str(directory))
             else:
-                _remove(directory, report, dry_run)
+                _remove(directory, report, dry_run, managed_root=root)
     return report
 
 
@@ -222,7 +241,10 @@ def clean_tmp(all_entries: bool = False, dry_run: bool = False) -> CleanReport:
     report = CleanReport()
     settings = get_settings()
     with _maybe_lock(dry_run):
-        rem_cnt, rem_bytes = recover_incomplete_deletions(settings.data_dir, dry_run=dry_run)
+        root = settings.data_dir
+        rem_cnt, rem_bytes, rem_failed, rem_warnings = recover_incomplete_deletions_checked(root, dry_run=dry_run)
+        report.failed.extend(rem_failed)
+        report.warnings.extend(rem_warnings)
         if rem_cnt:
             report.estimated_reclaimable_bytes += rem_bytes
             if not dry_run:
@@ -231,7 +253,11 @@ def clean_tmp(all_entries: bool = False, dry_run: bool = False) -> CleanReport:
             report.removed.append(f".deleting.* ({rem_cnt} tombstones)")
 
         tmp_root = settings.tmp_dir
-        if not tmp_root.is_dir() or is_symlink_or_junction(tmp_root):
+        ok_tmp, reason_tmp = validate_managed_path(root, tmp_root)
+        if not ok_tmp:
+            report.warnings.append(reason_tmp)
+            return report
+        if not tmp_root.is_dir():
             return report
 
         protected_refs, _, jobs_ok = active_job_guards()
@@ -249,7 +275,7 @@ def clean_tmp(all_entries: bool = False, dry_run: bool = False) -> CleanReport:
             except OSError:
                 continue
             if all_entries or mtime <= cutoff:
-                _remove(item, report, dry_run)
+                _remove(item, report, dry_run, managed_root=root)
             else:
                 report.kept.append(str(item))
     return report
@@ -266,12 +292,16 @@ def clean_legacy(dry_run: bool = False, yes: bool = False) -> CleanReport:
     report = CleanReport()
     with _maybe_lock(dry_run):
         root = get_settings().data_dir
+        ok_root, reason_root = validate_managed_path(root)
+        if not ok_root:
+            report.warnings.append(reason_root)
+            return report
         if not root.is_dir():
             return report
         for name in sorted(_LEGACY_DATA_ENTRIES):
             cand = root / name
             if cand.exists() or is_symlink_or_junction(cand):
-                _remove(cand, report, dry_run)
+                _remove(cand, report, dry_run, managed_root=root)
     return report
 
 
@@ -300,12 +330,19 @@ def evict_indexed_videos(
     report = CleanReport()
     settings = get_settings()
     with _maybe_lock(dry_run):
+        ok_root, reason_root = validate_managed_path(settings.data_dir)
+        if not ok_root:
+            report.warnings.append(reason_root)
+            return report
         protected_refs, _, jobs_ok = active_job_guards()
         if not jobs_ok:
-            report.warnings.append("jobs.db unreadable; refusing eviction of indexed videos")
+            report.warnings.append("jobs/leases unreadable; refusing eviction of indexed videos")
             return report
 
         inv = collect_storage_inventory()
+        if inv.incomplete:
+            report.warnings.append("storage inventory incomplete; refusing eviction of indexed videos")
+            return report
         quota = settings.data_max_bytes
         bytes_to_free = (
             max(0, int(target_bytes))
@@ -320,16 +357,15 @@ def evict_indexed_videos(
             if not db_path.is_file():
                 return report
             try:
-                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-                conn.row_factory = sqlite3.Row
-                try:
+                with readonly_sqlite_snapshot(db_path) as conn:
+                    if conn is None:
+                        report.warnings.append("index.db unreadable in dry-run; skipping video eviction preview")
+                        return report
                     rows = conn.execute(
                         "SELECT id, source, title, frames_dir FROM videos "
                         "ORDER BY COALESCE(last_analyzed_at, created_at, '') ASC, duration_seconds DESC"
                     ).fetchall()
-                finally:
-                    conn.close()
-            except sqlite3.Error:
+            except (sqlite3.Error, OSError):
                 report.warnings.append("index.db unreadable in dry-run; skipping video eviction preview")
                 return report
             usage_by_id = {

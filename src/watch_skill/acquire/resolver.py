@@ -15,7 +15,7 @@ from watch_skill.acquire import cache, cobalt, direct, ytdlp
 from watch_skill.acquire.identify import identify
 from watch_skill.acquire.sources import SourceKind, classify_source, is_url_kind
 from watch_skill.acquire.types import AcquireResult
-from watch_skill.errors import AcquisitionError
+from watch_skill.errors import AcquisitionError, WatchSkillError
 from watch_skill.health.log import record_incident
 
 VIDEO_EXTS = ytdlp.VIDEO_EXTS
@@ -106,7 +106,11 @@ def _try_chain(
             source=source, kind=kind, video_path=Path(dl["video_path"]),
             subtitle_path=dl["subtitle_path"], info=dl["info"], acquirer="yt-dlp",
         )
-    except AcquisitionError as exc:
+    except WatchSkillError as exc:
+        if exc.code == "storage.quota_exceeded":
+            raise
+        if not isinstance(exc, AcquisitionError):
+            raise
         failures.append(f"yt-dlp: {exc.message}")
         record_incident("acquire_fallback", "yt-dlp failed, trying fallbacks", url=source)
         print(f"[watch-skill] yt-dlp failed ({exc.code}) — trying fallbacks…", file=sys.stderr)
@@ -118,7 +122,11 @@ def _try_chain(
                 source=source, kind=kind, video_path=video, acquirer="cobalt",
                 info={"url": source},
             )
-        except AcquisitionError as exc:
+        except WatchSkillError as exc:
+            if exc.code == "storage.quota_exceeded":
+                raise
+            if not isinstance(exc, AcquisitionError):
+                raise
             failures.append(f"cobalt: {exc.message}")
             record_incident("acquire_fallback", "cobalt failed, trying ffmpeg", url=source)
             print(f"[watch-skill] cobalt failed ({exc.code}) — trying direct ffmpeg…", file=sys.stderr)
@@ -129,7 +137,11 @@ def _try_chain(
             source=source, kind=kind, video_path=video, acquirer="ffmpeg",
             info={"url": source},
         )
-    except AcquisitionError as exc:
+    except WatchSkillError as exc:
+        if exc.code == "storage.quota_exceeded":
+            raise
+        if not isinstance(exc, AcquisitionError):
+            raise
         failures.append(f"ffmpeg: {exc.message}")
 
     raise AcquisitionError(
@@ -175,27 +187,55 @@ def acquire(
             return cached
 
     _guard_source_network(source)
-    from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
+    from watch_skill.health.storage import (  # noqa: PLC0415
+        collect_storage_inventory,
+        download_budget_scope,
+        reserve_storage,
+        safe_dir_bytes,
+    )
 
     cache_k = cache.cache_key(source)
+    out_dir = cache.entry_dir(source, create=True)
+    pre_inv = collect_storage_inventory(include_reservations=True)
+    if pre_inv.quota_bytes > 0:
+        pre_avail = max(0, pre_inv.quota_bytes - pre_inv.total_bytes - pre_inv.active_reserved_bytes)
+        min_init = min(65536, max(1, pre_avail))
+    else:
+        min_init = 65536
     with reserve_storage(
-        estimated_bytes=0,
+        estimated_bytes=min_init,
         purpose="download",
         protected_refs=[source, cache_k],
+        tracked_paths=[out_dir],
     ) as lease:
-        out_dir = cache.entry_dir(source, create=True)
-        result = _try_chain(source, kind, out_dir, audio_only, duration_cap)
-        result = identify(result)
-        if result.video_path is not None and result.video_path.is_file():
-            lease.renew(estimated_bytes=result.video_path.stat().st_size)
-        # Audio-only fetches are not committed: a later full fetch must not be
-        # shadowed by a cache entry that has no video frames in it.
-        if use_cache and not audio_only:
-            cache.commit(
-                source, result.video_path, result.subtitle_path, result.info,
-                content_digest=result.revision.content_digest if result.revision else None,
+        max_budget = lease.remaining_budget()
+        total_allowed = (max_budget + min_init) if max_budget is not None else None
+        if total_allowed is not None and total_allowed <= 0:
+            raise WatchSkillError(
+                "insufficient storage headroom before starting download",
+                code="storage.quota_exceeded",
+                fix="run `watch-skill clean --all` or raise WATCHSKILL_DATA_MAX_BYTES",
+                details={"source": source},
             )
-        return result
+        try:
+            with download_budget_scope(total_allowed, lease):
+                result = _try_chain(source, kind, out_dir, audio_only, duration_cap)
+            result = identify(result)
+            lease.renew(planned_total_bytes=safe_dir_bytes(out_dir))
+            # Audio-only fetches are not committed: a later full fetch must not be
+            # shadowed by a cache entry that has no video frames in it.
+            if use_cache and not audio_only:
+                cache.commit(
+                    source, result.video_path, result.subtitle_path, result.info,
+                    content_digest=result.revision.content_digest if result.revision else None,
+                )
+            return result
+        except BaseException:
+            if not (out_dir / cache.ENTRY_FILE).is_file():
+                import shutil  # noqa: PLC0415
+
+                shutil.rmtree(out_dir, ignore_errors=True)
+            raise
 
 
 def fetch_captions_only(source: str) -> AcquireResult:

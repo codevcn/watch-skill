@@ -410,6 +410,7 @@ def get_moment(
     allow_stale: bool = False,
 ) -> MomentContext:
     """Dense context around one moment: nearby frames, transcript, OCR."""
+    from watch_skill.health.storage import artifact_read_lease  # noqa: PLC0415
     from watch_skill.index.store import require_current
     from watch_skill.perceive.budget import validate_max_frames
 
@@ -423,32 +424,36 @@ def get_moment(
             fix="run watch_video on it first",
         )
     require_current(video_id_or_source, allow_stale=allow_stale)
+    read_refs = [video["id"]]
+    if video.get("frames_dir"):
+        read_refs.append(Path(str(video["frames_dir"])).name)
     lo, hi = timestamp - window / 2, timestamp + window / 2
-    conn = connect()
-    try:
-        frames = conn.execute(
-            """SELECT id, scene_id, timestamp, frame_path, description FROM scenes
-               WHERE video_id = ? AND timestamp BETWEEN ? AND ?
-               ORDER BY timestamp""",
-            (video["id"], lo, hi),
-        ).fetchall()
-        if not frames:
-            frames = frames_near(conn, video["id"], timestamp, limit=max_frames)
-            frames = sorted(frames, key=lambda f: f["timestamp"])
-        else:
-            frames = [dict(r) for r in frames][:max_frames]
-        segments = conn.execute(
-            """SELECT start, end, text, words_json FROM segments
-               WHERE video_id = ? AND end >= ? AND start <= ? ORDER BY start""",
-            (video["id"], lo, hi),
-        ).fetchall()
-        ocr = conn.execute(
-            """SELECT timestamp, text, confidence FROM ocr_blocks
-               WHERE video_id = ? AND timestamp BETWEEN ? AND ? ORDER BY timestamp""",
-            (video["id"], lo, hi),
-        ).fetchall()
-    finally:
-        conn.close()
+    with artifact_read_lease(read_refs, purpose="get_moment"):
+        conn = connect()
+        try:
+            frames = conn.execute(
+                """SELECT id, scene_id, timestamp, frame_path, description FROM scenes
+                   WHERE video_id = ? AND timestamp BETWEEN ? AND ?
+                   ORDER BY timestamp""",
+                (video["id"], lo, hi),
+            ).fetchall()
+            if not frames:
+                frames = frames_near(conn, video["id"], timestamp, limit=max_frames)
+                frames = sorted(frames, key=lambda f: f["timestamp"])
+            else:
+                frames = [dict(r) for r in frames][:max_frames]
+            segments = conn.execute(
+                """SELECT start, end, text, words_json FROM segments
+                   WHERE video_id = ? AND end >= ? AND start <= ? ORDER BY start""",
+                (video["id"], lo, hi),
+            ).fetchall()
+            ocr = conn.execute(
+                """SELECT timestamp, text, confidence FROM ocr_blocks
+                   WHERE video_id = ? AND timestamp BETWEEN ? AND ? ORDER BY timestamp""",
+                (video["id"], lo, hi),
+            ).fetchall()
+        finally:
+            conn.close()
     # Words are stored as JSON on the segment; decode them here so callers
     # get structure instead of a string, and name the word actually being
     # spoken at the asked-for instant — the point of storing them at all.

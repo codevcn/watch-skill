@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 
-from watch_skill.errors import AcquisitionError
+from watch_skill.errors import AcquisitionError, WatchSkillError
 
 
 def _api_url() -> str | None:
@@ -66,18 +66,66 @@ def _request_media_url(url: str, timeout: float = 60.0) -> str:
     )
 
 
-def download(url: str, dest: Path, timeout: float = 1800.0) -> Path:
-    """Resolve via cobalt and stream the media to ``dest``."""
+def download(
+    url: str,
+    dest: Path,
+    timeout: float = 1800.0,
+    *,
+    max_bytes: int | None = None,
+    lease: Any = None,
+) -> Path:
+    """Resolve via cobalt and stream the media to ``dest`` within storage quota."""
+    from watch_skill.health.storage import current_download_budget  # noqa: PLC0415
+
+    ctx_max, ctx_lease = current_download_budget()
+    eff_max = max_bytes if max_bytes is not None else ctx_max
+    eff_lease = lease if lease is not None else ctx_lease
+    max_bytes, lease = eff_max, eff_lease
     media_url = _request_media_url(url)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
+    written = 0
+    last_lease_check = 0
     try:
         with httpx.stream("GET", media_url, follow_redirects=True, timeout=timeout) as resp:
             resp.raise_for_status()
+            raw_cl = resp.headers.get("content-length")
+            if raw_cl and raw_cl.strip().isdigit():
+                cl = int(raw_cl.strip())
+                if max_bytes is not None and cl > max_bytes:
+                    raise WatchSkillError(
+                        f"remote download size ({cl} B) exceeds remaining storage quota ({max_bytes} B)",
+                        code="storage.quota_exceeded",
+                        fix="run `watch-skill clean --all` or raise WATCHSKILL_DATA_MAX_BYTES",
+                        details={"url": url, "content_length": cl, "max_bytes": max_bytes},
+                    )
+                if lease is not None:
+                    lease.renew(planned_total_bytes=cl)
+
             with tmp.open("wb") as fh:
-                for chunk in resp.iter_bytes(1024 * 256):
+                for chunk in resp.iter_bytes(65536):
+                    if not chunk:
+                        continue
+                    next_total = written + len(chunk)
+                    if max_bytes is not None and next_total > max_bytes:
+                        raise WatchSkillError(
+                            f"download stream exceeded remaining quota ({next_total} > {max_bytes} B)",
+                            code="storage.quota_exceeded",
+                            fix="run `watch-skill clean --all` or raise WATCHSKILL_DATA_MAX_BYTES",
+                            details={"url": url, "written": next_total, "max_bytes": max_bytes},
+                        )
+                    if lease is not None and (written - last_lease_check >= 65536 or written == 0):
+                        fh.flush()
+                        lease.check_additional_write(len(chunk))
+                        last_lease_check = written
                     fh.write(chunk)
+                    written = next_total
+        if lease is not None:
+            lease.renew(planned_total_bytes=written)
         tmp.replace(dest)
+    except WatchSkillError:
+        tmp.unlink(missing_ok=True)
+        raise
     except httpx.HTTPError as exc:
         tmp.unlink(missing_ok=True)
         raise AcquisitionError(

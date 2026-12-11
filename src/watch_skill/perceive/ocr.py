@@ -118,8 +118,17 @@ def _build_engine(lang: str):
         params.update(_script_params(lang))
     try:
         from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
+        from watch_skill.policy import Channel, guard_egress  # noqa: PLC0415
 
-        with reserve_storage(estimated_bytes=0, purpose="ocr_model_download"):
+        has_cached = models_dir.is_dir() and any(models_dir.rglob("*.onnx"))
+        if not has_cached:
+            guard_egress(Channel.SOURCE)
+        est_ocr_bytes = 0 if has_cached else 25 * 1024 * 1024
+        with reserve_storage(
+            estimated_bytes=est_ocr_bytes,
+            purpose="ocr_model_download",
+            tracked_paths=[models_dir],
+        ):
             _engines[lang] = RapidOCR(params=params)
     except WatchSkillError:
         raise

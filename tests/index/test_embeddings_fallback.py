@@ -77,9 +77,16 @@ def test_a_missing_dependency_still_reports_the_install_command(
 
 
 def test_idle_eviction_protects_in_flight_embed_and_reloads_from_local_cache(
+    tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import sys
+
+    from watch_skill import config
+
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(tmp_path / "emb_data"))
+    monkeypatch.setenv("WATCHSKILL_OFFLINE", "0")
+    config.reset_settings()
 
     embeddings.release_models()
     calls: list[dict[str, object]] = []
@@ -92,6 +99,8 @@ def test_idle_eviction_protects_in_flight_embed_and_reloads_from_local_cache(
     class _FakeTextEmbedding:
         def __init__(self, model_name: str, **kwargs):
             calls.append({"model_name": model_name, **kwargs})
+            if len(calls) == 1 and kwargs.get("local_files_only") is True:
+                raise ValueError("not yet in local cache")
 
         def embed(self, texts: list[str]):
             seen_inside_embed.append(
@@ -109,7 +118,9 @@ def test_idle_eviction_protects_in_flight_embed_and_reloads_from_local_cache(
         out = embeddings.embed_texts(["hello"], model_name="BAAI/bge-small-en-v1.5")
         assert out == [[1.0, 0.0]]
         assert seen_inside_embed == [0], "model was evicted while embed() was active"
-        assert calls[0]["local_files_only"] is False
+        # First load probes local cache first, then falls back to network acquisition on miss.
+        assert calls[0]["local_files_only"] is True
+        assert calls[1]["local_files_only"] is False
 
         # Not yet idle -> stays loaded; once past idle window -> drops from _models.
         embeddings._tracker.touch("BAAI/bge-small-en-v1.5", now=100.0)
@@ -121,6 +132,8 @@ def test_idle_eviction_protects_in_flight_embed_and_reloads_from_local_cache(
 
         # Next use after idle eviction uses the warm local cache without re-validating online.
         assert embeddings.embed_texts(["again"], model_name="BAAI/bge-small-en-v1.5") == [[1.0, 0.0]]
-        assert calls[1]["local_files_only"] is True
+        assert calls[2]["local_files_only"] is True
+        assert len(calls) == 3
     finally:
         embeddings.release_models()
+        config.reset_settings()

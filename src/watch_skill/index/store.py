@@ -349,19 +349,27 @@ def index_watch_result(result: WatchResult, describe_scenes: bool = True) -> str
     from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
 
     est_frame_bytes = 0
+    emb_items = len(result.transcript.segments)
+    text_bytes = sum(len(s.text.encode("utf-8")) for s in result.transcript.segments)
+    n_frames = 0
     if result.perception is not None:
+        n_frames = len(result.perception.frames)
         for frame in result.perception.frames:
+            emb_items += len(frame.ocr_blocks)
+            for b in frame.ocr_blocks:
+                text_bytes += len(b.text.encode("utf-8"))
             try:
                 if frame.path.is_file():
                     est_frame_bytes += frame.path.stat().st_size
             except OSError:
                 pass
+    est_db_wal_bytes = max(8192, text_bytes * 4 + emb_items * 1600 + n_frames * 2048)
     protected = [result.acquisition.source]
     if result.acquisition.revision is not None:
         protected.append(result.acquisition.revision.revision_id)
 
     with reserve_storage(
-        estimated_bytes=est_frame_bytes,
+        estimated_bytes=est_frame_bytes + est_db_wal_bytes,
         purpose="index_commit",
         protected_refs=protected,
     ):
@@ -433,15 +441,21 @@ def augment_video(video_id: str, perception: Any) -> int:
     from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
 
     est_bytes = 0
+    emb_items = 0
+    text_bytes = 0
     for frame in perception.frames:
+        emb_items += len(frame.ocr_blocks)
+        for b in frame.ocr_blocks:
+            text_bytes += len(b.text.encode("utf-8"))
         try:
             if frame.path.is_file():
                 est_bytes += frame.path.stat().st_size
         except OSError:
             pass
+    est_db_wal_bytes = max(4096, text_bytes * 4 + emb_items * 1600 + len(perception.frames) * 2048)
 
     with reserve_storage(
-        estimated_bytes=est_bytes,
+        estimated_bytes=est_bytes + est_db_wal_bytes,
         purpose="augment_video",
         protected_refs=[video_id],
     ):

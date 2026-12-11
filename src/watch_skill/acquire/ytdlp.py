@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from watch_skill.config import get_settings
-from watch_skill.errors import AcquisitionError
+from watch_skill.errors import AcquisitionError, WatchSkillError
 from watch_skill.health.binaries import require_binary
 from watch_skill.health.doctor import update_yt_dlp
 from watch_skill.health.log import record_incident
@@ -231,16 +231,30 @@ def probe_has_audio(url: str) -> bool | None:
     return False
 
 
-def _download_once(url: str, out_dir: Path, audio_only: bool) -> dict[str, Any]:
+def _download_once(
+    url: str,
+    out_dir: Path,
+    audio_only: bool,
+    *,
+    max_bytes: int | None = None,
+    lease: Any = None,
+) -> dict[str, Any]:
     """One yt-dlp download attempt. Raises AcquisitionError with captured stderr."""
+    from watch_skill.health.storage import current_download_budget  # noqa: PLC0415
+
+    ctx_max, ctx_lease = current_download_budget()
+    max_bytes = max_bytes if max_bytes is not None else ctx_max
+    lease = lease if lease is not None else ctx_lease
     out_dir.mkdir(parents=True, exist_ok=True)
 
     def attempt(selector: str):
-        return _run_yt_dlp(
-            ["-N", "8", "-f", selector, "--merge-output-format", "mp4",
-             *_common_subtitle_args(), "-o", str(out_dir / "media.%(ext)s")],
-            url,
-        )
+        args = [
+            "-N", "8", "-f", selector, "--merge-output-format", "mp4",
+            *_common_subtitle_args(), "-o", str(out_dir / "media.%(ext)s"),
+        ]
+        if max_bytes is not None and max_bytes > 0:
+            args.extend(["--max-filesize", str(int(max_bytes))])
+        return _run_yt_dlp(args, url)
 
     audio_status = "audio_expected"
     if audio_only:
@@ -260,9 +274,33 @@ def _download_once(url: str, out_dir: Path, audio_only: bool) -> dict[str, Any]:
                 audio_status = "audio_unknown"
 
     video = _pick_video(out_dir)
+    if (
+        video is not None
+        and max_bytes is not None
+        and video.is_file()
+        and video.stat().st_size > max_bytes
+    ):
+        video.unlink(missing_ok=True)
+        raise WatchSkillError(
+            f"downloaded media ({video.stat().st_size if video.exists() else 'oversized'}) "
+            f"exceeded remaining storage quota ({max_bytes} B)",
+            code="storage.quota_exceeded",
+            fix="run `watch-skill clean --all` or raise WATCHSKILL_DATA_MAX_BYTES",
+            details={"url": url, "max_bytes": max_bytes},
+        )
     # yt-dlp may exit non-zero on a subtitle 429 even when the media landed;
     # "media file present" is the success test (reference-proven behavior).
     if video is None:
+        if max_bytes is not None and (
+            "file is larger than max-filesize" in (result.stderr or "").lower()
+            or "max-filesize" in (result.stderr or "").lower()
+        ):
+            raise WatchSkillError(
+                f"media download aborted at storage quota limit ({max_bytes} B)",
+                code="storage.quota_exceeded",
+                fix="run `watch-skill clean --all` or raise WATCHSKILL_DATA_MAX_BYTES",
+                details={"url": url, "max_bytes": max_bytes},
+            )
         raise AcquisitionError(
             f"yt-dlp produced no media file (exit {result.returncode})",
             code="acquire.ytdlp_failed",
@@ -270,6 +308,8 @@ def _download_once(url: str, out_dir: Path, audio_only: bool) -> dict[str, Any]:
             details={"url": url, "stderr_tail": result.stderr[-2000:],
                      "audio_status": audio_status},
         )
+    if lease is not None and video.is_file():
+        lease.renew(planned_total_bytes=video.stat().st_size)
     info = _read_info(out_dir, url)
     _ensure_original_subs(out_dir, url, info)
     return {
@@ -283,11 +323,19 @@ def _download_once(url: str, out_dir: Path, audio_only: bool) -> dict[str, Any]:
     }
 
 
-def download(url: str, out_dir: Path, audio_only: bool = False) -> dict[str, Any]:
+def download(
+    url: str,
+    out_dir: Path,
+    audio_only: bool = False,
+) -> dict[str, Any]:
     """Download with self-healing: on extractor breakage, update yt-dlp and retry once."""
     try:
         return _download_once(url, out_dir, audio_only)
-    except AcquisitionError as exc:
+    except WatchSkillError as exc:
+        if exc.code == "storage.quota_exceeded":
+            raise
+        if not isinstance(exc, AcquisitionError):
+            raise
         stderr_tail = str(exc.details.get("stderr_tail", ""))
         if not is_breakage(stderr_tail):
             raise

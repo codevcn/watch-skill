@@ -15,7 +15,9 @@ import os
 import struct
 import sys
 import threading
+from pathlib import Path
 
+from watch_skill.errors import WatchSkillError
 from watch_skill.models.lifecycle import CacheIdleTracker
 
 MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
@@ -80,7 +82,6 @@ def _get_model(name: str):
             if existing is not None:
                 _tracker.touch(name)
             return existing
-        use_local_cache = local_only or (name in _locally_cached)
         try:
             import warnings  # noqa: PLC0415
 
@@ -93,17 +94,27 @@ def _get_model(name: str):
                 # docs/DECISIONS.md was measured on the current (mean) pooling
                 warnings.filterwarnings("ignore", message=".*mean pooling.*")
                 try:
+                    # Always try local-only cache first so cached models never hit download paths.
                     _models[name] = TextEmbedding(
                         model_name=name,
                         cache_dir=cache_dir,
-                        local_files_only=use_local_cache,
+                        local_files_only=True,
                     )
                 except Exception:
-                    if not use_local_cache or local_only:
+                    if local_only:
                         raise
                     from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
+                    from watch_skill.policy import Channel, guard_egress  # noqa: PLC0415
 
-                    with reserve_storage(estimated_bytes=0, purpose="embedding_model_download"):
+                    guard_egress(Channel.SOURCE)
+                    cache_p = Path(cache_dir)
+                    has_cached = cache_p.is_dir() and any(cache_p.rglob("*.onnx"))
+                    est_model_bytes = 0 if has_cached else 95 * 1024 * 1024
+                    with reserve_storage(
+                        estimated_bytes=est_model_bytes,
+                        purpose="embedding_model_download",
+                        tracked_paths=[cache_p],
+                    ):
                         _models[name] = TextEmbedding(
                             model_name=name,
                             cache_dir=cache_dir,
@@ -111,6 +122,8 @@ def _get_model(name: str):
                         )
                 _tracker.touch(name)
                 _locally_cached.add(name)
+        except WatchSkillError:
+            raise
         except ImportError:
             _unavailable = True
             print(
