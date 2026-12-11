@@ -431,6 +431,7 @@ def test_mid_ffmpeg_popen_cancellation_kills_process_and_fails_cleanly(tmp_path:
     _make_static_clip(clip, duration=5.0, fps=10)
     meta = media.probe(clip)
     ev = threading.Event()
+    spawned = threading.Event()
     terminated = False
     real_popen = hybrid.subprocess.Popen
 
@@ -443,6 +444,7 @@ def test_mid_ffmpeg_popen_cancellation_kills_process_and_fails_cleanly(tmp_path:
             self.stdout = io.StringIO("")
             self.stderr = io.StringIO("")
             self._killed = False
+            spawned.set()
 
         def poll(self):
             return -1 if self._killed else None
@@ -459,14 +461,27 @@ def test_mid_ffmpeg_popen_cancellation_kills_process_and_fails_cleanly(tmp_path:
             self._killed = True
             return -1
 
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self._killed = True
+            return False
+
     def selective_popen(cmd, *args, **kwargs):
-        if "ffmpeg" in Path(str(cmd[0])).stem.lower():
+        if "ffmpeg" in Path(str(cmd[0])).stem.lower() and "-vf" in cmd:
             return SlowProc(cmd, *args, **kwargs)
         return real_popen(cmd, *args, **kwargs)
 
     monkeypatch.setattr(hybrid.subprocess, "Popen", selective_popen)
-    timer = threading.Timer(0.12, ev.set)
-    timer.start()
+
+    def _trigger_after_spawn() -> None:
+        if spawned.wait(timeout=15.0):
+            threading.Event().wait(0.05)
+            ev.set()
+
+    trigger = threading.Thread(target=_trigger_after_spawn, daemon=True)
+    trigger.start()
     try:
         with pytest.raises(PerceptionError) as excinfo:
             perceive_engine.perceive(
@@ -479,8 +494,9 @@ def test_mid_ffmpeg_popen_cancellation_kills_process_and_fails_cleanly(tmp_path:
                 cancel_event=ev,
             )
     finally:
-        timer.cancel()
+        trigger.join(timeout=2.0)
 
+    assert spawned.is_set()
     assert terminated is True
     assert excinfo.value.code == "perceive.cancelled"
 

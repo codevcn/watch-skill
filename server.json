@@ -1,11 +1,11 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.oxbshw/watch-skill",
+  "name": "io.github.codevcn/watch-skill",
   "description": "Local-first AI Video Analysis Engine: video frames, OCR, transcripts, memory, and cited evidence.",
   "version": "2.0.0",
-  "websiteUrl": "https://github.com/oxbshw/watch-skill",
+  "websiteUrl": "https://github.com/codevcn/watch-skill",
   "repository": {
-    "url": "https://github.com/oxbshw/watch-skill",
+    "url": "https://github.com/codevcn/watch-skill",
     "source": "github"
   },
   "packages": [
