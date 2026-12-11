@@ -143,47 +143,51 @@ def watch(
     progress("extracting frames (scenes, dedup, OCR)", 0.35)
     from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
 
-    reserve_storage(estimated_bytes=0, purpose="watch")
-    perception: PerceptionResult | None = None
-    if not transcript_only and acq.video_path is not None:
-        perception = perceive(
+    with reserve_storage(
+        estimated_bytes=0,
+        purpose="watch",
+        protected_refs=[source, work_dir.name],
+    ):
+        perception: PerceptionResult | None = None
+        if not transcript_only and acq.video_path is not None:
+            perception = perceive(
+                acq.video_path,
+                work_dir / "frames",
+                source_label=source,
+                start_seconds=start_seconds,
+                end_seconds=end_seconds,
+                max_frames=max_frames,
+                frame_width=frame_width,
+                cue_timestamps=cue_timestamps,
+                strict_cues=explicit_cues,
+                run_ocr=run_ocr,
+                ocr_lang=acq.info.get("language"),  # auto: Arabic video -> Arabic OCR
+                metadata=metadata,
+            )
+
+        progress("transcribing (captions -> local whisper)", 0.7)
+        transcript = get_transcript(
             acq.video_path,
-            work_dir / "frames",
-            source_label=source,
+            work_dir,
+            subtitle_path=acq.subtitle_path,
+            has_audio=metadata.has_audio,
+            allow_local=allow_local_whisper,
+            allow_cloud=allow_cloud_stt,
+            whisper_model=whisper_model,
             start_seconds=start_seconds,
             end_seconds=end_seconds,
-            max_frames=max_frames,
-            frame_width=frame_width,
-            cue_timestamps=cue_timestamps,
-            strict_cues=explicit_cues,
-            run_ocr=run_ocr,
-            ocr_lang=acq.info.get("language"),  # auto: Arabic video -> Arabic OCR
-            metadata=metadata,
+            word_timestamps=word_timestamps,
         )
+        if start_seconds is not None or end_seconds is not None:
+            transcript = transcript.filter_range(start_seconds, end_seconds)
 
-    progress("transcribing (captions -> local whisper)", 0.7)
-    transcript = get_transcript(
-        acq.video_path,
-        work_dir,
-        subtitle_path=acq.subtitle_path,
-        has_audio=metadata.has_audio,
-        allow_local=allow_local_whisper,
-        allow_cloud=allow_cloud_stt,
-        whisper_model=whisper_model,
-        start_seconds=start_seconds,
-        end_seconds=end_seconds,
-        word_timestamps=word_timestamps,
-    )
-    if start_seconds is not None or end_seconds is not None:
-        transcript = transcript.filter_range(start_seconds, end_seconds)
+        from watch_skill.config import get_settings
 
-    from watch_skill.config import get_settings
+        do_diarize = get_settings().diarization_enabled if diarize is None else diarize
+        if do_diarize and transcript and acq.video_path is not None:
+            from watch_skill.transcribe.diarize import diarize_transcript
 
-    do_diarize = get_settings().diarization_enabled if diarize is None else diarize
-    if do_diarize and transcript and acq.video_path is not None:
-        from watch_skill.transcribe.diarize import diarize_transcript
-
-        transcript = diarize_transcript(transcript, acq.video_path, work_dir)
+            transcript = diarize_transcript(transcript, acq.video_path, work_dir)
 
     return WatchResult(
         acquisition=acq,

@@ -363,3 +363,195 @@ def test_legacy_finalize_live_migration_and_worker_fail_no_retry(tmp_path: Path,
     assert after.attempt == 1
     assert after.error is not None
     assert after.error["error"] == "jobs.legacy_removed"
+
+
+def test_cross_process_reservation_blocks_overcommit_and_releases_on_exit(tmp_path: Path, monkeypatch) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", "1000")
+    config.reset_settings()
+
+    ready_flag = tmp_path / "holder_ready.flag"
+    release_flag = tmp_path / "holder_release.flag"
+    holder_script = (
+        "import os, time\n"
+        "from pathlib import Path\n"
+        "from watch_skill import config\n"
+        "from watch_skill.health.storage import reserve_storage\n"
+        "config.reset_settings()\n"
+        "with reserve_storage(estimated_bytes=600, purpose='holder'):\n"
+        f"    Path({str(ready_flag)!r}).write_text('ok', encoding='utf-8')\n"
+        f"    while not Path({str(release_flag)!r}).exists():\n"
+        "        time.sleep(0.05)\n"
+    )
+    env = os.environ.copy()
+    env["WATCHSKILL_DATA_DIR"] = str(data_dir)
+    env["WATCHSKILL_DATA_MAX_BYTES"] = "1000"
+    proc = subprocess.Popen([sys.executable, "-c", holder_script], env=env)
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready_flag.exists() and time.monotonic() < deadline:
+            assert proc.poll() is None
+            time.sleep(0.05)
+        assert ready_flag.exists()
+
+        # Second process/caller requesting 600 bytes (600 + 600 = 1200 > 1000) must be rejected.
+        with pytest.raises(WatchSkillError) as excinfo:
+            storage.reserve_storage(estimated_bytes=600, purpose="contender", auto_cleanup=False)
+        assert excinfo.value.code == "storage.quota_exceeded"
+        assert storage.collect_storage_inventory().active_reserved_bytes == 600
+
+        release_flag.write_text("go", encoding="utf-8")
+        assert proc.wait(timeout=10) == 0
+    finally:
+        release_flag.write_text("go", encoding="utf-8")
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    # Once released, contender reservation succeeds cleanly.
+    with storage.reserve_storage(estimated_bytes=600, purpose="contender", auto_cleanup=False) as lease:
+        assert lease.reserved_bytes == 600
+
+
+def test_dry_run_creates_no_files_and_failure_accounting_is_honest(tmp_path: Path, monkeypatch) -> None:
+    missing_dir = tmp_path / "nonexistent_data"
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(missing_dir))
+    config.reset_settings()
+
+    clean.clean_all(dry_run=True)
+    clean.clean_legacy(dry_run=True)
+    clean.evict_indexed_videos(target_bytes=100, dry_run=True)
+    assert not missing_dir.exists()
+
+    # Partial / failed atomic deletion must not be reported as freed or removed.
+    data_dir = tmp_path / "data2"
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("WATCHSKILL_CACHE_MAX_BYTES", "10")
+    config.reset_settings()
+
+    locked_dir = data_dir / "cache" / "locked_entry"
+    locked_dir.mkdir(parents=True)
+    (locked_dir / "entry.json").write_text("{}", encoding="utf-8")
+    (locked_dir / "blob.bin").write_bytes(b"b" * 1000)
+
+    monkeypatch.setattr(clean, "atomic_delete_dir", lambda path: (False, 200))
+    rep = clean.clean_cache(all_entries=True, dry_run=False)
+    assert rep.estimated_reclaimable_bytes >= 1000
+    assert rep.actual_reclaimed_bytes == 200
+    assert rep.freed_bytes == 200
+    assert str(locked_dir) in rep.failed
+    assert str(locked_dir) not in rep.removed
+
+
+def test_protected_cache_counts_against_cap_and_legacy_includes_loops_verifications(tmp_path: Path, monkeypatch) -> None:
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("WATCHSKILL_CACHE_MAX_BYTES", "500")
+    config.reset_settings()
+
+    # Protected synchronous lease holds a 700-byte cache entry; cap is 500 -> un-evictable over-cap!
+    src_url = "https://example.com/protected.mp4"
+    from watch_skill.acquire.cache import cache_key
+
+    cdir = data_dir / "cache" / cache_key(src_url)
+    cdir.mkdir(parents=True)
+    (cdir / "entry.json").write_text("{}", encoding="utf-8")
+    (cdir / "video.mp4").write_bytes(b"p" * 700)
+
+    with storage.reserve_storage(estimated_bytes=0, purpose="sync_watch", protected_refs=[src_url]):
+        rep = clean.clean_cache(all_entries=False, dry_run=False)
+    assert rep.cap_reached is False
+    assert str(cdir) in rep.kept
+    assert (cdir / "video.mp4").is_file()
+
+    (data_dir / "loops").mkdir()
+    (data_dir / "loops" / "l.txt").write_text("1", encoding="utf-8")
+    (data_dir / "verifications").mkdir()
+    (data_dir / "verifications" / "v.txt").write_text("1", encoding="utf-8")
+    leg_rep = clean.clean_legacy(dry_run=False, yes=True)
+    assert len(leg_rep.removed) == 2
+    assert not (data_dir / "loops").exists()
+    assert not (data_dir / "verifications").exists()
+
+
+def test_incomplete_inventory_raises_conservatively(tmp_path: Path, monkeypatch) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(data_dir))
+    config.reset_settings()
+
+    monkeypatch.setattr(storage, "safe_dir_bytes_checked", lambda p: (0, True, [f"{p}: Permission denied"]))
+    (data_dir / "frames").mkdir()
+    inv = storage.collect_storage_inventory()
+    assert inv.incomplete is True
+    assert inv.inventory_errors
+    with pytest.raises(WatchSkillError) as excinfo:
+        storage.reserve_storage(estimated_bytes=0, purpose="write", auto_cleanup=False)
+    assert excinfo.value.code == "storage.quota_exceeded"
+
+
+def test_evict_indexed_videos_and_interrupted_tombstone_consistency(tmp_path: Path, monkeypatch) -> None:
+    from watch_skill.index import db as index_db
+
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(data_dir))
+    config.reset_settings()
+
+    frames_v1 = data_dir / "frames" / "vid_old"
+    frames_v1.mkdir(parents=True)
+    (frames_v1 / "frame_0001.jpg").write_bytes(b"a" * 800)
+
+    frames_v2 = data_dir / "frames" / "vid_new"
+    frames_v2.mkdir(parents=True)
+    (frames_v2 / "frame_0001.jpg").write_bytes(b"b" * 800)
+
+    # Simulate an interrupted tombstone directory left behind by an earlier crash.
+    tombstone = data_dir / "frames" / ".deleting.vid_old.crash123"
+    tombstone.mkdir(parents=True)
+    (tombstone / "leftover.jpg").write_bytes(b"c" * 300)
+
+    conn = index_db.connect()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO videos (id, source, title, duration_seconds, frames_dir, created_at, last_analyzed_at) "
+                "VALUES ('vid_old', 'C:/v/old.mp4', 'Old', 10.0, ?, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+                (str(frames_v1),),
+            )
+            conn.execute(
+                "INSERT INTO videos (id, source, title, duration_seconds, frames_dir, created_at, last_analyzed_at) "
+                "VALUES ('vid_new', 'C:/v/new.mp4', 'New', 10.0, ?, '2026-06-01 00:00:00', '2026-06-01 00:00:00')",
+                (str(frames_v2),),
+            )
+    finally:
+        conn.close()
+
+    # dry_run reads read-only and leaves both DB rows and tombstone untouched.
+    dry = clean.evict_indexed_videos(target_bytes=500, dry_run=True)
+    assert "vid_old" in dry.removed
+    assert dry.estimated_reclaimable_bytes >= 800
+    assert dry.actual_reclaimed_bytes == 0
+    assert not list(data_dir.glob(".storage_leases/*"))
+    conn_ro = sqlite3.connect(f"file:{data_dir / 'index.db'}?mode=ro", uri=True)
+    assert conn_ro.execute("SELECT COUNT(*) FROM videos").fetchone()[0] == 2
+    conn_ro.close()
+    assert tombstone.exists()
+
+    # Eviction + tmp tombstone recovery leaves disk and DB consistent.
+    rep = clean.evict_indexed_videos(target_bytes=700, dry_run=False, yes=True)
+    rep_tmp = clean.clean_tmp(dry_run=False)
+    assert not tombstone.exists()
+    assert rep_tmp.freed_bytes >= 300
+    assert not frames_v1.exists()
+    assert frames_v2.exists()
+    assert rep.actual_reclaimed_bytes >= 800
+    conn_after = index_db.connect()
+    try:
+        remaining = [r[0] for r in conn_after.execute("SELECT id FROM videos").fetchall()]
+        assert remaining == ["vid_new"]
+    finally:
+        conn_after.close()
+
+

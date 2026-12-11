@@ -171,21 +171,28 @@ def dense_resample(
         work = Path(tempfile.mkdtemp(prefix="watch-skill-esc-", dir=_escalation_dir(video["id"])))
         window_started = time.monotonic()
         try:
-            perception = perceive(
-                acq.video_path, work,
-                start_seconds=max(0.0, center - half),
-                end_seconds=center + half,
-                max_frames=frame_budget,
-                frame_width=resolution,
-                # An explicit OCR opt-out also applies to escalation. Do not
-                # surprise a private/offline workflow with a model download.
-                run_ocr=settings.ocr_enabled,
-            )
+            from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
+
+            with reserve_storage(
+                estimated_bytes=0,
+                purpose="answer_escalation",
+                protected_refs=[video["id"], work.name],
+            ):
+                perception = perceive(
+                    acq.video_path, work,
+                    start_seconds=max(0.0, center - half),
+                    end_seconds=center + half,
+                    max_frames=frame_budget,
+                    frame_width=resolution,
+                    # An explicit OCR opt-out also applies to escalation. Do not
+                    # surprise a private/offline workflow with a model download.
+                    run_ocr=settings.ocr_enabled,
+                )
+                new_items += augment_video(video["id"], perception)
         except WatchSkillError as exc:
             print(f"[watch-skill] escalation resample failed ({exc.code})", file=sys.stderr)
             _record_window(frame_budget, time.monotonic() - window_started)
             continue
-        new_items += augment_video(video["id"], perception)
         # Indexing the recovered evidence is part of what a window costs, so
         # it is measured with it — otherwise the model under-predicts and the
         # next window overruns by exactly the embedding time.

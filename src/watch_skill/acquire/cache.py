@@ -207,9 +207,10 @@ def evict_lru(max_bytes: int | None = None) -> int:
         entries.sort()  # oldest first
         while total > cap and entries:
             _, directory, size = entries.pop(0)
-            atomic_delete_dir(directory)
-            total -= size
-            evicted += 1
+            deleted, actual = atomic_delete_dir(directory)
+            total -= actual if actual > 0 or deleted else 0
+            if deleted:
+                evicted += 1
         return evicted
 
 

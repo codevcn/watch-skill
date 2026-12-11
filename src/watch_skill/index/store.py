@@ -336,31 +336,50 @@ def _video_id_for_result(conn: sqlite3.Connection, result: WatchResult) -> str:
 
 def index_watch_result(result: WatchResult, describe_scenes: bool = True) -> str:
     """Persist everything a watch pass learned; returns the video_id."""
-    conn = connect()
-    try:
-        with conn:
-            video_id = _video_id_for_result(conn, result)
-        frames_dir, displaced = _persist_frames(result, video_id)
+    from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
+
+    est_frame_bytes = 0
+    if result.perception is not None:
+        for frame in result.perception.frames:
+            try:
+                if frame.path.is_file():
+                    est_frame_bytes += frame.path.stat().st_size
+            except OSError:
+                pass
+    protected = [result.acquisition.source]
+    if result.acquisition.revision is not None:
+        protected.append(result.acquisition.revision.revision_id)
+
+    with reserve_storage(
+        estimated_bytes=est_frame_bytes,
+        purpose="index_commit",
+        protected_refs=protected,
+    ):
+        conn = connect()
         try:
             with conn:
-                _insert_video(conn, result, video_id, frames_dir)
-                items = _insert_derived(conn, result, video_id)
-                _index_texts(conn, video_id, items)
-        except BaseException:
-            # The rows rolled back, so the frames must too. Without this the
-            # database keeps the previous scene rows while their frame files
-            # have already been replaced, and a committed frame_path resolves
-            # to nothing.
-            _rollback_frames(frames_dir, displaced)
-            raise
-        _commit_frames(displaced)
-        if describe_scenes:
-            with conn:
-                _maybe_describe_scenes(conn, video_id)
-    finally:
-        conn.close()
-    _distill_notes_safely(video_id)
-    return video_id
+                video_id = _video_id_for_result(conn, result)
+            frames_dir, displaced = _persist_frames(result, video_id)
+            try:
+                with conn:
+                    _insert_video(conn, result, video_id, frames_dir)
+                    items = _insert_derived(conn, result, video_id)
+                    _index_texts(conn, video_id, items)
+            except BaseException:
+                # The rows rolled back, so the frames must too. Without this the
+                # database keeps the previous scene rows while their frame files
+                # have already been replaced, and a committed frame_path resolves
+                # to nothing.
+                _rollback_frames(frames_dir, displaced)
+                raise
+            _commit_frames(displaced)
+            if describe_scenes:
+                with conn:
+                    _maybe_describe_scenes(conn, video_id)
+        finally:
+            conn.close()
+        _distill_notes_safely(video_id)
+        return video_id
 
 
 def _distill_notes_safely(video_id: str) -> None:
@@ -385,35 +404,50 @@ def augment_video(video_id: str, perception: Any) -> int:
     found (new scene frames, OCR blocks, their FTS + embedding rows) into the
     already-indexed video. Returns the number of new text items indexed.
     """
-    conn = connect()
-    try:
-        with conn:
-            to_embed: list[tuple] = []
-            for frame in perception.frames:
-                cur = conn.execute(
-                    """INSERT INTO scenes (video_id, scene_id, timestamp, frame_path, phash, reason)
-                       VALUES (?, ?, ?, ?, ?, ?)""",
-                    (
-                        video_id, frame.scene_id, frame.timestamp_seconds,
-                        str(frame.path), frame.phash, "escalation",
-                    ),
-                )
-                scene_row = cur.lastrowid
-                for block in frame.ocr_blocks:
-                    ocr_cur = conn.execute(
-                        """INSERT INTO ocr_blocks
-                           (video_id, scene_row_id, timestamp, text, x1, y1, x2, y2, confidence)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+    from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
+
+    est_bytes = 0
+    for frame in perception.frames:
+        try:
+            if frame.path.is_file():
+                est_bytes += frame.path.stat().st_size
+        except OSError:
+            pass
+
+    with reserve_storage(
+        estimated_bytes=est_bytes,
+        purpose="augment_video",
+        protected_refs=[video_id],
+    ):
+        conn = connect()
+        try:
+            with conn:
+                to_embed: list[tuple] = []
+                for frame in perception.frames:
+                    cur = conn.execute(
+                        """INSERT INTO scenes (video_id, scene_id, timestamp, frame_path, phash, reason)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
                         (
-                            video_id, scene_row, frame.timestamp_seconds, block.text,
-                            *block.bbox, block.confidence,
+                            video_id, frame.scene_id, frame.timestamp_seconds,
+                            str(frame.path), frame.phash, "escalation",
                         ),
                     )
-                    to_embed.append(("ocr", ocr_cur.lastrowid, frame.timestamp_seconds, block.text))
-            _index_texts(conn, video_id, to_embed)
-            return len(to_embed)
-    finally:
-        conn.close()
+                    scene_row = cur.lastrowid
+                    for block in frame.ocr_blocks:
+                        ocr_cur = conn.execute(
+                            """INSERT INTO ocr_blocks
+                               (video_id, scene_row_id, timestamp, text, x1, y1, x2, y2, confidence)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (
+                                video_id, scene_row, frame.timestamp_seconds, block.text,
+                                *block.bbox, block.confidence,
+                            ),
+                        )
+                        to_embed.append(("ocr", ocr_cur.lastrowid, frame.timestamp_seconds, block.text))
+                _index_texts(conn, video_id, to_embed)
+                return len(to_embed)
+        finally:
+            conn.close()
 
 
 def _lookup_row(conn: sqlite3.Connection, video_id_or_source: str) -> dict[str, Any] | None:

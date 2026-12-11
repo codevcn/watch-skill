@@ -16,7 +16,7 @@ import gc
 from pathlib import Path
 
 from watch_skill.config import get_settings
-from watch_skill.errors import PerceptionError
+from watch_skill.errors import PerceptionError, WatchSkillError
 from watch_skill.models.lifecycle import CacheIdleTracker
 from watch_skill.perceive.types import OcrBlock
 
@@ -117,7 +117,12 @@ def _build_engine(lang: str):
     if lang != "default":
         params.update(_script_params(lang))
     try:
-        _engines[lang] = RapidOCR(params=params)
+        from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
+
+        with reserve_storage(estimated_bytes=0, purpose="ocr_model_download"):
+            _engines[lang] = RapidOCR(params=params)
+    except WatchSkillError:
+        raise
     except Exception as exc:
         raise PerceptionError(
             f"could not initialize the {lang} OCR engine: {exc}",

@@ -177,18 +177,25 @@ def acquire(
     _guard_source_network(source)
     from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
 
-    reserve_storage(estimated_bytes=0, purpose="download")
-    out_dir = cache.entry_dir(source, create=True)
-    result = _try_chain(source, kind, out_dir, audio_only, duration_cap)
-    result = identify(result)
-    # Audio-only fetches are not committed: a later full fetch must not be
-    # shadowed by a cache entry that has no video frames in it.
-    if use_cache and not audio_only:
-        cache.commit(
-            source, result.video_path, result.subtitle_path, result.info,
-            content_digest=result.revision.content_digest if result.revision else None,
-        )
-    return result
+    cache_k = cache.cache_key(source)
+    with reserve_storage(
+        estimated_bytes=0,
+        purpose="download",
+        protected_refs=[source, cache_k],
+    ) as lease:
+        out_dir = cache.entry_dir(source, create=True)
+        result = _try_chain(source, kind, out_dir, audio_only, duration_cap)
+        result = identify(result)
+        if result.video_path is not None and result.video_path.is_file():
+            lease.renew(estimated_bytes=result.video_path.stat().st_size)
+        # Audio-only fetches are not committed: a later full fetch must not be
+        # shadowed by a cache entry that has no video frames in it.
+        if use_cache and not audio_only:
+            cache.commit(
+                source, result.video_path, result.subtitle_path, result.info,
+                content_digest=result.revision.content_digest if result.revision else None,
+            )
+        return result
 
 
 def fetch_captions_only(source: str) -> AcquireResult:
@@ -205,10 +212,14 @@ def fetch_captions_only(source: str) -> AcquireResult:
     _guard_source_network(source)
     from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
 
-    reserve_storage(estimated_bytes=0, purpose="download")
-    out_dir = cache.entry_dir(source, create=True)
-    probe = ytdlp.fetch_captions(source, out_dir)
-    return AcquireResult(
-        source=source, kind=kind, video_path=None,
-        subtitle_path=probe["subtitle_path"], info=probe["info"], acquirer="yt-dlp",
-    )
+    with reserve_storage(
+        estimated_bytes=0,
+        purpose="download_captions",
+        protected_refs=[source, cache.cache_key(source)],
+    ):
+        out_dir = cache.entry_dir(source, create=True)
+        probe = ytdlp.fetch_captions(source, out_dir)
+        return AcquireResult(
+            source=source, kind=kind, video_path=None,
+            subtitle_path=probe["subtitle_path"], info=probe["info"], acquirer="yt-dlp",
+        )

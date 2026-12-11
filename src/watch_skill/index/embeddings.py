@@ -101,11 +101,14 @@ def _get_model(name: str):
                 except Exception:
                     if not use_local_cache or local_only:
                         raise
-                    _models[name] = TextEmbedding(
-                        model_name=name,
-                        cache_dir=cache_dir,
-                        local_files_only=False,
-                    )
+                    from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
+
+                    with reserve_storage(estimated_bytes=0, purpose="embedding_model_download"):
+                        _models[name] = TextEmbedding(
+                            model_name=name,
+                            cache_dir=cache_dir,
+                            local_files_only=False,
+                        )
                 _tracker.touch(name)
                 _locally_cached.add(name)
         except ImportError:
