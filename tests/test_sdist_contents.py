@@ -199,3 +199,14 @@ class TestWheel:
         names = zipfile.ZipFile(wheel).namelist()
         assert [n for n in names if n.endswith("AGENTS.md")] == []
         assert [n for n in names if "/tests/" in n] == []
+
+
+def test_r2_pyinstaller_spec_bundles_whisper_vad_and_surfaces_api() -> None:
+    """Regression: frozen watch-skill.exe must bundle faster_whisper silero VAD assets, ctranslate2 libs, and REST API."""
+    spec_text = (REPO / "packaging" / "watch-skill.spec").read_text(encoding="utf-8")
+    assert 'collect_data_files("faster_whisper")' in spec_text
+    assert 'collect_dynamic_libs("ctranslate2")' in spec_text
+    assert '"faster_whisper"' in spec_text
+    assert '"ctranslate2"' in spec_text
+    assert '"watch_skill.surfaces.api"' in spec_text
+    assert '"fastapi"' in spec_text

@@ -18,7 +18,20 @@ datas = [
 ]
 
 # Targeted data files
-for _pkg in ("watch-skill", "fastmcp", "mcp"):
+for _pkg in (
+    "watch-skill",
+    "fastmcp",
+    "mcp",
+    "faster-whisper",
+    "ctranslate2",
+    "fastapi",
+    "uvicorn",
+    "rapidocr",
+    "fastembed",
+    "onnxruntime",
+    "huggingface-hub",
+    "tokenizers",
+):
     try:
         datas += copy_metadata(_pkg)
     except Exception:
@@ -27,6 +40,8 @@ for _pkg in ("watch-skill", "fastmcp", "mcp"):
 datas += collect_data_files("rapidocr")
 datas += collect_data_files("fastembed")
 datas += collect_data_files("onnxruntime")
+datas += collect_data_files("faster_whisper")
+datas += collect_data_files("ctranslate2")
 datas += collect_data_files("fastmcp")
 datas += collect_data_files("jsonschema")
 datas += collect_data_files("jsonschema_specifications")
@@ -34,6 +49,7 @@ datas += collect_data_files("jsonschema_specifications")
 # Targeted dynamic libraries
 binaries = []
 binaries += collect_dynamic_libs("onnxruntime")
+binaries += collect_dynamic_libs("ctranslate2")
 
 # Targeted hidden imports (explicitly excluding tensorrt and unused frameworks)
 hiddenimports = [
@@ -104,11 +120,16 @@ for _pkg in (
     "watch_skill.library",
     "watch_skill.models",
     "watch_skill.perceive",
+    "watch_skill.surfaces.api",
     "watch_skill.surfaces.mcp",
     "watch_skill.update_engine",
     "fastmcp",
+    "fastapi",
+    "uvicorn",
     "mcp",
     "anyio",
+    "faster_whisper",
+    "ctranslate2",
 ):
     hiddenimports += collect_submodules(_pkg)
 hiddenimports += [m for m in collect_submodules("rapidocr") if "tensorrt" not in m]
