@@ -6,7 +6,8 @@ that produced it has exited.
 """
 from __future__ import annotations
 
-from watch_skill.jobs.registry import JobContext, register
+from watch_skill.errors import PerceptionError
+from watch_skill.jobs.registry import JobCancelled, JobContext, register
 from watch_skill.jobs.types import JobStage
 
 # Rough share of a watch that each stage accounts for. Progress from real
@@ -47,17 +48,23 @@ def _watch_job(ctx: JobContext) -> tuple[str | None, str | None]:
     start_seconds, end_seconds, cues = parse_watch_times(
         payload.get("start"), payload.get("end"), payload.get("timestamps")
     )
-    result = watch(
-        payload["source"],
-        start_seconds=start_seconds,
-        end_seconds=end_seconds,
-        max_frames=payload.get("budget"),
-        frame_width=payload.get("resolution"),
-        cue_timestamps=cues,
-        transcript_only=bool(payload.get("transcript_only", False)),
-        allow_cloud_stt=payload.get("cloud_stt"),
-        on_progress=on_progress,
-    )
+    try:
+        result = watch(
+            payload["source"],
+            start_seconds=start_seconds,
+            end_seconds=end_seconds,
+            max_frames=payload.get("budget"),
+            frame_width=payload.get("resolution"),
+            cue_timestamps=cues,
+            transcript_only=bool(payload.get("transcript_only", False)),
+            allow_cloud_stt=payload.get("cloud_stt"),
+            on_progress=on_progress,
+            is_cancelled=ctx.is_cancelled,
+        )
+    except PerceptionError as exc:
+        if exc.code == "perceive.cancelled":
+            raise JobCancelled(ctx.job.job_id) from exc
+        raise
     ctx.checkpoint(JobStage.EMBED, _STAGE_PROGRESS[JobStage.EMBED])
     video_id = index_watch_result(result)
     ctx.checkpoint(JobStage.FINALIZE, _STAGE_PROGRESS[JobStage.FINALIZE])

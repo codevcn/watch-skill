@@ -340,3 +340,146 @@ def test_cancel_timeout_and_bounded_fallback_cleanup(tmp_path: Path, monkeypatch
     assert len(res_to) == 20
     assert all(not f.ok for f in res_to)
     assert list(out_to.glob(".hybrid_stage_*")) == []
+
+
+def test_sparse_never_fabricates_target_pts_without_showinfo(tmp_path: Path, monkeypatch) -> None:
+    clip = tmp_path / "no_pts.mp4"
+    _make_static_clip(clip, duration=3.0, fps=10)
+
+    def fake_run(cmd, *args, **kwargs):
+        dest = Path(cmd[-1])
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (64, 64), (10, 20, 30)).save(dest)
+        return subprocess.CompletedProcess(cmd, 0, "", "frame=1\n")
+
+    monkeypatch.setattr(hybrid.subprocess, "run", fake_run)
+    res = media.extract_frames_at(clip, [1.25], tmp_path / "no_pts_out", duration_seconds=3.0)
+    assert len(res) == 1
+    assert res[0].ok is False
+    assert "showinfo" in (res[0].error or "").lower()
+
+
+def test_end_clamping_preserves_distinct_requested_timestamps_and_independent_files(tmp_path: Path) -> None:
+    clip = tmp_path / "clamp.mp4"
+    _make_static_clip(clip, duration=4.0, fps=10)
+
+    out = media.extract_frames_at(clip, [3.98, 3.99, 4.0], tmp_path / "clamp_out", duration_seconds=4.0)
+    assert [f.requested_seconds for f in out] == [3.98, 3.99, 4.0]
+    assert all(f.ok and f.path is not None and f.path.is_file() for f in out)
+    # Every returned ExtractedFrame owns its own file on disk.
+    paths = [f.path for f in out if f.path is not None]
+    assert len(set(paths)) == 3
+    for f in out:
+        assert f.actual_seconds <= 4.0
+
+
+def test_bframe_reordered_stream_pts_and_invalid_explicit_timestamps(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(tmp_path / "data"))
+    config.reset_settings()
+
+    bframe = tmp_path / "bframes.mp4"
+    subprocess.run(
+        [
+            _ffmpeg(), "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15:duration=4",
+            "-c:v", "libx264", "-bf", "3", "-b_strategy", "1", "-pix_fmt", "yuv420p", str(bframe),
+        ],
+        check=True,
+    )
+    res = media.extract_frames_at(bframe, [0.4, 1.8, 3.2], tmp_path / "bf_out")
+    assert len(res) == 3
+    assert all(f.ok and f.path and f.path.is_file() for f in res)
+    assert res[0].actual_seconds < res[1].actual_seconds < res[2].actual_seconds
+
+    for bad in ([float("nan")], [float("inf")], [-0.5], [12.0]):
+        with pytest.raises(PerceptionError) as excinfo:
+            perceive_engine.perceive(
+                bframe, tmp_path / "bad_ts", explicit_timestamps=bad, run_ocr=False
+            )
+        assert excinfo.value.code == "perceive.invalid_timestamp"
+        assert excinfo.value.fix
+
+
+def test_boundary_gaps_focused_sparse_and_exhaustive_flag(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(tmp_path / "data"))
+    config.reset_settings()
+
+    clip = tmp_path / "sub25.mp4"
+    _make_static_clip(clip, duration=25.0, fps=5)
+
+    # Focused window [0, 22] with only 2 explicit frames clustered near the beginning:
+    # interior gap is small, but trailing boundary gap (1.5 -> 22.0 = 20.5s) must be counted!
+    res = perceive_engine.perceive(
+        clip,
+        tmp_path / "cov_out",
+        start_seconds=0.0,
+        end_seconds=22.0,
+        max_frames=2,
+        explicit_timestamps=[0.5, 1.5],
+        run_ocr=False,
+    )
+    cov = res.coverage
+    assert cov is not None
+    assert cov["max_gap_seconds"] >= 19.0
+    assert cov["exhaustive"] is False
+    assert cov["status"] == "sparse"
+    assert any("sparse" in w.lower() for w in cov["warnings"])
+
+
+def test_mid_ffmpeg_popen_cancellation_kills_process_and_fails_cleanly(tmp_path: Path, monkeypatch) -> None:
+    clip = tmp_path / "cancel_pop.mp4"
+    _make_static_clip(clip, duration=5.0, fps=10)
+    meta = media.probe(clip)
+    ev = threading.Event()
+    terminated = False
+    real_popen = hybrid.subprocess.Popen
+
+    class SlowProc:
+        returncode = None
+
+        def __init__(self, *args, **kwargs):
+            import io
+
+            self.stdout = io.StringIO("")
+            self.stderr = io.StringIO("")
+            self._killed = False
+
+        def poll(self):
+            return -1 if self._killed else None
+
+        def terminate(self):
+            nonlocal terminated
+            terminated = True
+            self._killed = True
+
+        def kill(self):
+            self._killed = True
+
+        def wait(self, timeout=None):
+            self._killed = True
+            return -1
+
+    def selective_popen(cmd, *args, **kwargs):
+        if "ffmpeg" in Path(str(cmd[0])).stem.lower():
+            return SlowProc(cmd, *args, **kwargs)
+        return real_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(hybrid.subprocess, "Popen", selective_popen)
+    timer = threading.Timer(0.12, ev.set)
+    timer.start()
+    try:
+        with pytest.raises(PerceptionError) as excinfo:
+            perceive_engine.perceive(
+                clip,
+                tmp_path / "popen_cancel",
+                metadata=meta,
+                max_frames=4,
+                explicit_timestamps=[0.5, 1.5],
+                run_ocr=False,
+                cancel_event=ev,
+            )
+    finally:
+        timer.cancel()
+
+    assert terminated is True
+    assert excinfo.value.code == "perceive.cancelled"

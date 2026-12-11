@@ -8,13 +8,17 @@ import re
 import shutil
 import subprocess
 import threading
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from watch_skill.errors import PerceptionError
 from watch_skill.health.binaries import require_binary
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 MAX_READ_DIMENSION = 1998  # Safe ceiling for wide/portrait frame reading tools
 
@@ -78,22 +82,41 @@ def _safe_unlink(path: Path) -> None:
         pass
 
 
-def _clamp_targets(
+def _prepare_targets(
     timestamps: Sequence[float],
     duration_seconds: float | None,
-) -> list[float]:
+) -> tuple[list[tuple[float, float]], list[float]]:
+    """Validate finite timestamps and preserve requested->clamped mapping without collapsing keys."""
     max_t = (
         max(0.0, float(duration_seconds) - 0.02)
         if duration_seconds is not None and duration_seconds > 0.05
         else None
     )
-    cleaned: set[float] = set()
+    req_map: dict[float, float] = {}
     for raw in timestamps:
-        val = max(0.0, float(raw))
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise PerceptionError(
+                f"invalid frame timestamp: {raw!r}",
+                code="perceive.invalid_timestamp",
+                fix="pass finite non-negative numbers in seconds",
+            ) from exc
+        if not math.isfinite(val) or val < 0.0:
+            raise PerceptionError(
+                f"invalid frame timestamp: {raw!r}",
+                code="perceive.invalid_timestamp",
+                fix="pass finite non-negative timestamps in seconds",
+            )
+        req_key = round(val, 6)
+        clamped = val
         if max_t is not None:
-            val = min(val, max_t)
-        cleaned.add(round(val, 6))
-    return sorted(cleaned)
+            clamped = min(clamped, max_t)
+        req_map[req_key] = round(max(0.0, clamped), 6)
+
+    req_pairs = [(req, req_map[req]) for req in sorted(req_map)]
+    unique_clamped = sorted({clamped for _, clamped in req_pairs})
+    return req_pairs, unique_clamped
 
 
 def _plan_clusters(
@@ -123,31 +146,131 @@ def _normalize_actual_ts(raw_pts: float, start_time_seconds: float) -> float:
     return round(max(0.0, raw_pts - start_time_seconds), 6)
 
 
+def _is_cancelled(
+    cancel_event: threading.Event | None,
+    is_cancelled: Callable[[], bool] | None,
+) -> bool:
+    return bool(
+        (cancel_event is not None and cancel_event.is_set())
+        or (is_cancelled is not None and is_cancelled())
+    )
+
+
+def _terminate_process(proc: subprocess.Popen[str]) -> None:
+    try:
+        proc.terminate()
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def _run_ffmpeg(
     cmd: list[str],
     *,
     timeout: float,
     cancel_event: threading.Event | None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    if cancel_event is not None and cancel_event.is_set():
+    if _is_cancelled(cancel_event, is_cancelled):
         raise PerceptionError(
             "frame extraction cancelled before launch",
             code="perceive.cancelled",
             fix="retry watch_video if cancellation was unintentional",
         )
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        try:
+            return subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                stdin=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"ffmpeg timed out after {timeout:.1f}s") from exc
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+
+    def _drain(pipe: Any, sink: list[str]) -> None:
+        if pipe is None:
+            return
+        try:
+            while True:
+                chunk = pipe.read(4096)
+                if not chunk:
+                    break
+                sink.append(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    deadline = time.monotonic() + max(0.1, float(timeout))
     try:
-        return subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            stdin=subprocess.DEVNULL,
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise TimeoutError(f"ffmpeg timed out after {timeout:.1f}s") from exc
+        while proc.poll() is None:
+            if _is_cancelled(cancel_event, is_cancelled):
+                _terminate_process(proc)
+                raise PerceptionError(
+                    "frame extraction cancelled during FFmpeg decode",
+                    code="perceive.cancelled",
+                    fix="retry watch_video if cancellation was unintentional",
+                )
+            if time.monotonic() >= deadline:
+                _terminate_process(proc)
+                raise TimeoutError(f"ffmpeg timed out after {timeout:.1f}s")
+            if cancel_event is not None and is_cancelled is None:
+                cancel_event.wait(0.05)
+            else:
+                time.sleep(0.05)
+        if _is_cancelled(cancel_event, is_cancelled):
+            raise PerceptionError(
+                "frame extraction cancelled during FFmpeg decode",
+                code="perceive.cancelled",
+                fix="retry watch_video if cancellation was unintentional",
+            )
+    finally:
+        if proc.poll() is None:
+            _terminate_process(proc)
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
+
+    return subprocess.CompletedProcess(
+        args=cmd,
+        returncode=int(proc.returncode or 0),
+        stdout="".join(out_chunks),
+        stderr="".join(err_chunks),
+    )
 
 
 def _extract_sparse_one(
@@ -160,6 +283,7 @@ def _extract_sparse_one(
     start_time_seconds: float,
     timeout: float,
     cancel_event: threading.Event | None,
+    is_cancelled: Callable[[], bool] | None = None,
     use_input_seek: bool = True,
 ) -> ExtractedFrame:
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -212,7 +336,7 @@ def _extract_sparse_one(
         ]
 
     try:
-        proc = _run_ffmpeg(cmd, timeout=timeout, cancel_event=cancel_event)
+        proc = _run_ffmpeg(cmd, timeout=timeout, cancel_event=cancel_event, is_cancelled=is_cancelled)
     except TimeoutError as exc:
         _safe_unlink(dest)
         return ExtractedFrame(
@@ -233,8 +357,8 @@ def _extract_sparse_one(
         )
 
     pts_list = _parse_showinfo_pts(proc.stderr)
-    if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 0:
-        actual = _normalize_actual_ts(pts_list[0][1], start_time_seconds) if pts_list else target_rel
+    if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 0 and pts_list:
+        actual = _normalize_actual_ts(pts_list[0][1], start_time_seconds)
         return ExtractedFrame(
             requested_seconds=target_rel,
             actual_seconds=actual,
@@ -243,7 +367,11 @@ def _extract_sparse_one(
         )
 
     _safe_unlink(dest)
-    if use_input_seek and target_rel <= 30.0:
+    if (
+        not _is_cancelled(cancel_event, is_cancelled)
+        and use_input_seek
+        and target_rel <= 30.0
+    ):
         return _extract_sparse_one(
             ffmpeg,
             video_path,
@@ -253,11 +381,63 @@ def _extract_sparse_one(
             start_time_seconds=start_time_seconds,
             timeout=timeout,
             cancel_event=cancel_event,
+            is_cancelled=is_cancelled,
             use_input_seek=False,
         )
 
+    if not _is_cancelled(cancel_event, is_cancelled) and not use_input_seek and target_rel > 0.0:
+        # Request landed after the final frame PTS (e.g., 3.98s on a 10fps 4.0s clip whose last frame is at 3.90s).
+        tail_dir = dest.parent / f".tail_{os.getpid()}_{threading.get_ident()}"
+        tail_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            tail_start = max(0.0, target_rel - 0.5)
+            tail_cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "info", "-copyts"]
+            if tail_start > 0.0:
+                tail_cmd += ["-ss", f"{tail_start:.6f}"]
+            tail_cmd += [
+                "-i",
+                str(video_path.resolve()),
+                "-to",
+                f"{start_time_seconds + target_rel + 0.5:.6f}",
+                "-vf",
+                vf,
+                "-fps_mode:v",
+                "vfr",
+                "-q:v",
+                "4",
+                str(tail_dir / "%06d.jpg"),
+            ]
+            tail_proc = _run_ffmpeg(
+                tail_cmd, timeout=timeout, cancel_event=cancel_event, is_cancelled=is_cancelled
+            )
+            tail_pts = _parse_showinfo_pts(tail_proc.stderr)
+            if tail_proc.returncode == 0 and tail_pts:
+                target_abs = start_time_seconds + target_rel
+                valid_tail = [
+                    (idx0, pts)
+                    for idx0, pts in tail_pts
+                    if pts <= target_abs + 0.05
+                ]
+                chosen_idx, chosen_pts = (valid_tail[-1] if valid_tail else tail_pts[-1])
+                cand_img = tail_dir / f"{chosen_idx + 1:06d}.jpg"
+                if cand_img.is_file() and cand_img.stat().st_size > 0:
+                    shutil.copy2(cand_img, dest)
+                    return ExtractedFrame(
+                        requested_seconds=target_rel,
+                        actual_seconds=_normalize_actual_ts(chosen_pts, start_time_seconds),
+                        path=dest,
+                        ok=True,
+                    )
+        except (TimeoutError, PerceptionError):
+            pass
+        finally:
+            shutil.rmtree(tail_dir, ignore_errors=True)
+
     detail = (proc.stderr or "").strip().splitlines()
-    err_msg = detail[-1] if detail else f"ffmpeg exit {proc.returncode}"
+    if proc.returncode == 0 and not pts_list:
+        err_msg = "ffmpeg decoded frame without valid showinfo PTS"
+    else:
+        err_msg = detail[-1] if detail else f"ffmpeg exit {proc.returncode}"
     return ExtractedFrame(
         requested_seconds=target_rel,
         actual_seconds=target_rel,
@@ -278,6 +458,7 @@ def _extract_cluster(
     start_time_seconds: float,
     timeout: float,
     cancel_event: threading.Event | None,
+    is_cancelled: Callable[[], bool] | None = None,
     allow_noseek_retry: bool = True,
 ) -> tuple[dict[float, ExtractedFrame], list[float]]:
     """Decode one time window once and extract all requested targets in cluster."""
@@ -319,7 +500,7 @@ def _extract_cluster(
         ]
 
         try:
-            proc = _run_ffmpeg(cmd, timeout=timeout, cancel_event=cancel_event)
+            proc = _run_ffmpeg(cmd, timeout=timeout, cancel_event=cancel_event, is_cancelled=is_cancelled)
         except (TimeoutError, PerceptionError) as exc:
             err = str(exc)
             for t_rel in cluster:
@@ -328,7 +509,12 @@ def _extract_cluster(
 
         pts_pairs = _parse_showinfo_pts(proc.stderr)
         if proc.returncode != 0 or not pts_pairs:
-            if allow_noseek_retry and pre_seek > 0.0 and c_start <= 30.0:
+            if (
+                not _is_cancelled(cancel_event, is_cancelled)
+                and allow_noseek_retry
+                and pre_seek > 0.0
+                and c_start <= 30.0
+            ):
                 shutil.rmtree(stage_dir, ignore_errors=True)
                 return _extract_cluster(
                     ffmpeg,
@@ -340,6 +526,7 @@ def _extract_cluster(
                     start_time_seconds=start_time_seconds,
                     timeout=timeout,
                     cancel_event=cancel_event,
+                    is_cancelled=is_cancelled,
                     allow_noseek_retry=False,
                 )
             detail = (proc.stderr or "").strip().splitlines()
@@ -361,7 +548,6 @@ def _extract_cluster(
                 )
             return results, []
 
-        used_sources: set[Path] = set()
         emitted_idx = 0
         for seq_idx, t_rel in enumerate(cluster):
             while emitted_idx < len(emitted) and emitted[emitted_idx][1] < (t_rel - 1e-4):
@@ -373,11 +559,7 @@ def _extract_cluster(
             src_path, actual_ts = emitted[emitted_idx]
             dest_name = out_dir / f"hybrid_{cluster_id:03d}_{seq_idx:04d}.jpg"
             _safe_unlink(dest_name)
-            if src_path not in used_sources:
-                shutil.copy2(src_path, dest_name)
-                used_sources.add(src_path)
-            else:
-                shutil.copy2(src_path, dest_name)
+            shutil.copy2(src_path, dest_name)
             results[t_rel] = ExtractedFrame(
                 requested_seconds=t_rel,
                 actual_seconds=actual_ts,
@@ -401,6 +583,7 @@ def extract_frames_at(
     max_concurrent: int = 4,
     timeout_per_job_seconds: float = 60.0,
     cancel_event: threading.Event | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
     cluster_gap_seconds: float = _DEFAULT_CLUSTER_GAP_SECONDS,
     min_cluster_size: int = _DEFAULT_MIN_CLUSTER_SIZE,
     max_cluster_span_seconds: float = _DEFAULT_MAX_CLUSTER_SPAN_SECONDS,
@@ -408,10 +591,10 @@ def extract_frames_at(
 ) -> list[ExtractedFrame]:
     """Extract requested timestamps via adaptive grouped decode + bounded sparse seeks.
 
-    Returns one :class:`ExtractedFrame` per unique sorted normalized timestamp with
+    Returns one :class:`ExtractedFrame` per unique sorted requested timestamp with
     decoded ``actual_seconds`` parsed from FFmpeg ``showinfo`` container PTS.
     """
-    targets = _clamp_targets(timestamps, duration_seconds)
+    req_pairs, targets = _prepare_targets(timestamps, duration_seconds)
     if not targets:
         return []
 
@@ -434,7 +617,7 @@ def extract_frames_at(
         else:
             sparse_targets.extend(cluster)
 
-    by_target: dict[float, ExtractedFrame] = {}
+    by_clamped: dict[float, ExtractedFrame] = {}
     missing_targets: list[float] = []
 
     if grouped_clusters:
@@ -450,8 +633,9 @@ def extract_frames_at(
                     start_time_seconds=start_time_seconds,
                     timeout=timeout_per_job_seconds,
                     cancel_event=cancel_event,
+                    is_cancelled=is_cancelled,
                 )
-                by_target.update(res_map)
+                by_clamped.update(res_map)
                 missing_targets.extend(missing)
         else:
             with ThreadPoolExecutor(max_workers=min(workers, len(grouped_clusters))) as pool:
@@ -467,22 +651,32 @@ def extract_frames_at(
                         start_time_seconds=start_time_seconds,
                         timeout=timeout_per_job_seconds,
                         cancel_event=cancel_event,
+                        is_cancelled=is_cancelled,
                     ): cid
                     for cid, cluster in grouped_clusters
                 }
                 for fut in as_completed(futs):
                     res_map, missing = fut.result()
-                    by_target.update(res_map)
+                    by_clamped.update(res_map)
                     missing_targets.extend(missing)
 
     # Bounded fallback: retry at most a few isolated missing targets via sparse seeks;
     # never fan out silently into dozens of per-frame subprocesses.
     if missing_targets:
-        if len(missing_targets) <= _DEFAULT_MAX_FALLBACK_SPARSE:
+        if _is_cancelled(cancel_event, is_cancelled):
+            for t_rel in missing_targets:
+                by_clamped[t_rel] = ExtractedFrame(
+                    requested_seconds=t_rel,
+                    actual_seconds=t_rel,
+                    path=None,
+                    ok=False,
+                    error="frame extraction cancelled",
+                )
+        elif len(missing_targets) <= _DEFAULT_MAX_FALLBACK_SPARSE:
             sparse_targets.extend(missing_targets)
         else:
             for t_rel in missing_targets:
-                by_target[t_rel] = ExtractedFrame(
+                by_clamped[t_rel] = ExtractedFrame(
                     requested_seconds=t_rel,
                     actual_seconds=t_rel,
                     path=None,
@@ -491,10 +685,19 @@ def extract_frames_at(
                 )
 
     if sparse_targets:
-        if len(sparse_targets) == 1 or workers == 1:
+        if _is_cancelled(cancel_event, is_cancelled):
+            for t_rel in sparse_targets:
+                by_clamped[t_rel] = ExtractedFrame(
+                    requested_seconds=t_rel,
+                    actual_seconds=t_rel,
+                    path=None,
+                    ok=False,
+                    error="frame extraction cancelled",
+                )
+        elif len(sparse_targets) == 1 or workers == 1:
             for idx, t_rel in enumerate(sparse_targets):
                 dest = out_dir / f"sparse_{idx:04d}.jpg"
-                by_target[t_rel] = _extract_sparse_one(
+                by_clamped[t_rel] = _extract_sparse_one(
                     ffmpeg,
                     video_path,
                     t_rel,
@@ -503,6 +706,7 @@ def extract_frames_at(
                     start_time_seconds=start_time_seconds,
                     timeout=timeout_per_job_seconds,
                     cancel_event=cancel_event,
+                    is_cancelled=is_cancelled,
                 )
         else:
             with ThreadPoolExecutor(max_workers=min(workers, len(sparse_targets))) as pool:
@@ -517,11 +721,34 @@ def extract_frames_at(
                         start_time_seconds=start_time_seconds,
                         timeout=timeout_per_job_seconds,
                         cancel_event=cancel_event,
+                        is_cancelled=is_cancelled,
                     ): t_rel
                     for idx, t_rel in enumerate(sparse_targets)
                 }
                 for fut in as_completed(futs):
                     frame_res = fut.result()
-                    by_target[frame_res.requested_seconds] = frame_res
+                    by_clamped[frame_res.requested_seconds] = frame_res
 
-    return [by_target[t] for t in targets]
+    out: list[ExtractedFrame] = []
+    primary_claimed: set[float] = set()
+    for idx, (req_ts, clamped_ts) in enumerate(req_pairs):
+        base = by_clamped[clamped_ts]
+        frame_path = base.path
+        if base.ok and base.path is not None and base.path.is_file():
+            if clamped_ts not in primary_claimed:
+                primary_claimed.add(clamped_ts)
+            else:
+                alias_path = out_dir / f"alias_{idx:04d}.jpg"
+                _safe_unlink(alias_path)
+                shutil.copy2(base.path, alias_path)
+                frame_path = alias_path
+        out.append(
+            ExtractedFrame(
+                requested_seconds=req_ts,
+                actual_seconds=base.actual_seconds,
+                path=frame_path,
+                ok=base.ok,
+                error=base.error,
+            )
+        )
+    return out

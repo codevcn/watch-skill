@@ -11,6 +11,8 @@ import hashlib
 import math
 import shutil
 import sys
+import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -185,6 +187,8 @@ def _extract_and_dedup(
     width: int,
     *,
     meta: VideoMetadata,
+    cancel_event: threading.Event | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> tuple[list[Frame], int, int, int]:
     """Hybrid-extract candidates, verify decoded PTS, and apply temporal+scene+tile dedup.
 
@@ -202,9 +206,29 @@ def _extract_and_dedup(
         width=width,
         start_time_seconds=meta.start_time_seconds,
         duration_seconds=meta.duration_seconds,
+        cancel_event=cancel_event,
+        is_cancelled=is_cancelled,
     )
 
-    by_req = {round(item.requested_seconds, 4): item for item in extracted_list}
+    if (cancel_event is not None and cancel_event.is_set()) or (
+        is_cancelled is not None and is_cancelled()
+    ):
+        raise PerceptionError(
+            "frame extraction cancelled",
+            code="perceive.cancelled",
+            fix="retry watch_video if cancellation was unintentional",
+        )
+    if extracted_list and all(
+        (not item.ok and "cancelled" in (item.error or "").lower())
+        for item in extracted_list
+    ):
+        raise PerceptionError(
+            "frame extraction cancelled",
+            code="perceive.cancelled",
+            fix="retry watch_video if cancellation was unintentional",
+        )
+
+    by_req = {round(item.requested_seconds, 6): item for item in extracted_list}
     kept: list[Frame] = []
     # Each entry: (Frame, luma array) retained only inside the 10s temporal window.
     recent_window: list[tuple[Frame, np.ndarray]] = []
@@ -213,7 +237,7 @@ def _extract_and_dedup(
     failed = 0
 
     for req_ts, scene_id, reason, is_pinned in unique:
-        res = by_req.get(round(req_ts, 4))
+        res = by_req.get(round(req_ts, 6))
         if res is None or not res.ok or res.path is None or not res.path.is_file():
             failed += 1
             continue
@@ -335,6 +359,7 @@ def _build_coverage(
     hi: float,
     meta: VideoMetadata,
     frames: list[Frame],
+    candidate_timestamps: list[float],
     candidate_count: int,
     extracted_ok: int,
     dropped: int,
@@ -345,12 +370,24 @@ def _build_coverage(
     ocr_report: dict[str, Any],
 ) -> dict[str, Any]:
     win_span = max(0.0, hi - lo)
-    timestamps = [f.timestamp_seconds for f in frames]
-    if len(timestamps) >= 2:
-        max_gap = max(timestamps[i + 1] - timestamps[i] for i in range(len(timestamps) - 1))
+    clamped_ts = sorted(min(hi, max(lo, f.timestamp_seconds)) for f in frames)
+    if clamped_ts and win_span > 0.0:
+        points = [lo, *clamped_ts, hi]
+        max_gap = max(points[i + 1] - points[i] for i in range(len(points) - 1))
     else:
         max_gap = win_span
+
+    cand_clamped = sorted(min(hi, max(lo, t)) for t in candidate_timestamps)
+    if cand_clamped and win_span > 0.0:
+        cand_points = [lo, *cand_clamped, hi]
+        candidate_max_gap = max(
+            cand_points[i + 1] - cand_points[i] for i in range(len(cand_points) - 1)
+        )
+    else:
+        candidate_max_gap = win_span
+
     effective_fps = round(len(frames) / win_span, 4) if win_span > 0 else 0.0
+    candidate_fps = candidate_count / win_span if win_span > 0 else 0.0
 
     warnings: list[str] = []
     if failed_extract > 0:
@@ -358,14 +395,21 @@ def _build_coverage(
     if ocr_report["status"] in {"partial", "failed"}:
         warnings.append(f"OCR {ocr_report['status']}: {ocr_report['failed_frames']} frame(s) failed")
 
-    is_sparse = (
-        not focused
-        and meta.duration_seconds > _LONG_VIDEO_WARN_SECONDS
-        and (len(frames) == 0 or max_gap > 15.0 or effective_fps < 0.08)
+    is_sparse = win_span > 0 and (
+        len(frames) == 0
+        or candidate_max_gap > 15.0
+        or (focused and candidate_max_gap > 10.0)
+        or (win_span >= 20.0 and candidate_fps < 0.08)
+        or (dropped == 0 and max_gap > 15.0)
     )
     if is_sparse:
+        gap_shown = max(max_gap, candidate_max_gap)
         warnings.append(
-            f"sparse sampling (max gap {max_gap:.1f}s across {meta.duration_seconds:.0f}s)"
+            f"sparse sampling (max gap {gap_shown:.1f}s across {win_span:.0f}s window)"
+        )
+    elif max_gap > 15.0 and len(frames) > 0:
+        warnings.append(
+            f"kept-frame boundary/interval gap reaches {max_gap:.1f}s after static deduplication"
         )
 
     if len(frames) == 0:
@@ -376,6 +420,16 @@ def _build_coverage(
         status = "sparse"
     else:
         status = "ok"
+
+    native_fps = float(meta.fps) if meta.fps is not None and meta.fps > 0 else None
+    is_exhaustive = bool(
+        win_span > 0
+        and len(frames) > 0
+        and failed_extract == 0
+        and native_fps is not None
+        and candidate_count >= max(1, int(math.ceil(win_span * native_fps * 0.9)))
+        and max_gap <= (1.5 / native_fps + 0.05)
+    )
 
     return {
         "status": status,
@@ -389,11 +443,51 @@ def _build_coverage(
         "failed_count": failed_extract,
         "effective_fps": effective_fps,
         "max_gap_seconds": round(max_gap, 3),
+        "candidate_max_gap_seconds": round(candidate_max_gap, 3),
         "sampling_mode": engine,
-        "exhaustive": bool(focused and win_span > 0 and candidate_count < cap and failed_extract == 0),
+        "exhaustive": is_exhaustive,
         "ocr": ocr_report,
         "warnings": warnings,
     }
+
+
+def _validate_numeric_timestamps(
+    raw_values: list[float] | None,
+    *,
+    lo: float,
+    hi: float,
+    enforce_window: bool,
+    label: str,
+) -> list[float]:
+    if not raw_values:
+        return []
+    out: list[float] = []
+    for raw in raw_values:
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise PerceptionError(
+                f"invalid {label} timestamp {raw!r}",
+                code="perceive.invalid_timestamp",
+                fix=f"pass finite timestamps within [{lo:.3f}, {hi:.3f}] seconds",
+            ) from exc
+        if not math.isfinite(val) or val < 0.0:
+            raise PerceptionError(
+                f"invalid {label} timestamp {raw!r}",
+                code="perceive.invalid_timestamp",
+                fix=f"pass finite non-negative timestamps within [{lo:.3f}, {hi:.3f}] seconds",
+            )
+        if enforce_window:
+            if val < (lo - 1e-6) or val > (hi + 1e-6):
+                raise PerceptionError(
+                    f"{label} timestamp {val:.3f}s is outside window [{lo:.3f}, {hi:.3f}]",
+                    code="perceive.invalid_timestamp",
+                    fix=f"pass timestamps within [{lo:.3f}, {hi:.3f}] seconds",
+                )
+            out.append(round(min(hi, max(lo, val)), 6))
+        elif lo <= val <= hi:
+            out.append(round(val, 6))
+    return out
 
 
 def perceive(
@@ -411,23 +505,38 @@ def perceive(
     *,
     strict_cues: bool = False,
     explicit_timestamps: list[float] | None = None,
+    cancel_event: threading.Event | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> PerceptionResult:
     """Run the full perception pass over ``video_path``.
 
     Focused mode engages when ``start_seconds``/``end_seconds`` are given.
     Caller-supplied explicit timestamps (``explicit_timestamps`` or ``cue_timestamps``
-    with ``strict_cues=True``) are never silently dropped: exceeding ``max_frames``
-    raises ``perceive.budget_exceeded``, and kept explicit frames bypass ``max_fps``
-    and inter-frame dedup.
+    with ``strict_cues=True``) are never silently dropped: non-finite or out-of-window
+    timestamps raise ``perceive.invalid_timestamp``, exceeding ``max_frames`` raises
+    ``perceive.budget_exceeded``, and kept explicit frames bypass ``max_fps`` and dedup.
     """
     settings = get_settings()
     width = frame_width if frame_width is not None else settings.frame_width
     cap = max_frames if max_frames is not None else settings.frame_cap
     do_ocr = run_ocr if run_ocr is not None else settings.ocr_enabled
 
+    if start_seconds is not None and not math.isfinite(float(start_seconds)):
+        raise PerceptionError(
+            f"invalid start timestamp {start_seconds!r}",
+            code="perceive.invalid_timestamp",
+            fix="pass a finite start timestamp in seconds",
+        )
+    if end_seconds is not None and not math.isfinite(float(end_seconds)):
+        raise PerceptionError(
+            f"invalid end timestamp {end_seconds!r}",
+            code="perceive.invalid_timestamp",
+            fix="pass a finite end timestamp in seconds",
+        )
+
     meta = metadata if metadata is not None else media.probe(video_path)
-    lo = start_seconds if start_seconds is not None else 0.0
-    hi = end_seconds if end_seconds is not None else meta.duration_seconds
+    lo = float(start_seconds) if start_seconds is not None else 0.0
+    hi = float(end_seconds) if end_seconds is not None else meta.duration_seconds
     focused = start_seconds is not None or end_seconds is not None
     if hi <= lo:
         raise PerceptionError(
@@ -439,11 +548,10 @@ def perceive(
     strict_raw = explicit_timestamps if explicit_timestamps is not None else (cue_timestamps if strict_cues else None)
     sidecar_raw = cue_timestamps if (explicit_timestamps is not None or not strict_cues) else None
 
-    strict_list = sorted({
-        round(float(t), 3)
-        for t in (strict_raw or [])
-        if math.isfinite(float(t)) and lo <= float(t) <= hi
-    })
+    strict_validated = _validate_numeric_timestamps(
+        strict_raw, lo=lo, hi=hi, enforce_window=True, label="explicit"
+    )
+    strict_list = sorted(set(strict_validated))
     if len(strict_list) > cap:
         raise PerceptionError(
             f"requested {len(strict_list)} explicit timestamps, exceeding max_frames={cap}",
@@ -457,13 +565,12 @@ def perceive(
 
     # Optional sidecar cues share remaining headroom after strict explicit timestamps.
     sidecar_headroom = max(0, cap - len(strict_list))
-    sidecar_cues = sorted({
-        round(float(t), 3)
-        for t in (sidecar_raw or [])
-        if math.isfinite(float(t)) and lo <= float(t) <= hi and round(float(t), 3) not in strict_list
-    })
+    sidecar_validated = _validate_numeric_timestamps(
+        sidecar_raw, lo=lo, hi=hi, enforce_window=False, label="cue"
+    )
+    strict_set = set(strict_list)
+    sidecar_cues = sorted({t for t in sidecar_validated if t not in strict_set})
     sidecar_cues = _even_sample(sidecar_cues, sidecar_headroom)
-    pinned_cues = [*strict_list, *sidecar_cues]
 
     scene_spans = detect_or_empty(
         video_path,
@@ -471,7 +578,7 @@ def perceive(
         end_seconds if focused else None,
     )
     min_gap = max(_MIN_GAP_SECONDS, 1.0 / max(0.2, float(settings.max_fps)))
-    detail_target = max(0, target - len(pinned_cues))
+    detail_target = max(0, target - len(strict_list) - len(sidecar_cues))
     candidates = _select_scene_candidates(scene_spans, lo, hi, detail_target, min_gap)
     engine = "scene" if len(scene_spans) >= 2 else "uniform"
     candidates = _uniform_fill(candidates, detail_target, lo, hi, scene_spans, min_gap=min_gap)
@@ -493,12 +600,27 @@ def perceive(
         if item[3] or not any(abs(item[0] - p) < 0.15 for p in pinned_ts)
     ]
 
+    deduped_cand_list = _dedup_candidates(filtered)
     out_dir.mkdir(parents=True, exist_ok=True)
     frames, dropped, extracted_ok, failed_extract = _extract_and_dedup(
-        video_path, filtered, out_dir, width, meta=meta
+        video_path,
+        deduped_cand_list,
+        out_dir,
+        width,
+        meta=meta,
+        cancel_event=cancel_event,
+        is_cancelled=is_cancelled,
     )
 
     if do_ocr and frames:
+        if (cancel_event is not None and cancel_event.is_set()) or (
+            is_cancelled is not None and is_cancelled()
+        ):
+            raise PerceptionError(
+                "perception cancelled before OCR",
+                code="perceive.cancelled",
+                fix="retry watch_video if cancellation was unintentional",
+            )
         ocr_report = _run_ocr(frames, lang=ocr_lang)
     else:
         ocr_report = {
@@ -516,7 +638,8 @@ def perceive(
         hi=hi,
         meta=meta,
         frames=frames,
-        candidate_count=len(_dedup_candidates(filtered)),
+        candidate_timestamps=[ts for ts, _, _, _ in deduped_cand_list],
+        candidate_count=len(deduped_cand_list),
         extracted_ok=extracted_ok,
         dropped=dropped,
         failed_extract=failed_extract,
@@ -531,7 +654,7 @@ def perceive(
         metadata=meta,
         frames=frames,
         scene_count=len(scene_spans),
-        candidate_count=len(_dedup_candidates(filtered)),
+        candidate_count=len(deduped_cand_list),
         deduped_count=dropped,
         engine=engine,
         focused=focused,

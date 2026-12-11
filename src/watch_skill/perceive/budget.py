@@ -67,21 +67,37 @@ def focused_budget(duration_seconds: float, max_frames: int | None = None) -> tu
 
 def parse_time(value: str | float | int | None) -> float | None:
     """Parse SS, MM:SS, or HH:MM:SS (optional .ms) into seconds."""
+    import math
+
     if value is None:
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        val = float(value)
+        if not math.isfinite(val):
+            raise ValueError(f"non-finite time value: {value!r}")
+        return val
     text = str(value).strip()
     if not text:
         return None
     parts = text.split(":")
     try:
         if len(parts) == 1:
-            return float(parts[0])
-        if len(parts) == 2:
-            return int(parts[0]) * 60 + float(parts[1])
-        if len(parts) == 3:
-            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+            val = float(parts[0])
+        elif len(parts) == 2:
+            mins, secs = int(parts[0]), float(parts[1])
+            if mins < 0 or secs < 0:
+                raise ValueError("negative")
+            val = mins * 60 + secs
+        elif len(parts) == 3:
+            hrs, mins, secs = int(parts[0]), int(parts[1]), float(parts[2])
+            if hrs < 0 or mins < 0 or secs < 0:
+                raise ValueError("negative")
+            val = hrs * 3600 + mins * 60 + secs
+        else:
+            val = float("nan")
+        if not math.isfinite(val):
+            raise ValueError("non-finite")
+        return val
     except ValueError:
         pass
     raise ValueError(f"cannot parse time value: {value!r} (expected SS, MM:SS, or HH:MM:SS)")

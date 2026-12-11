@@ -5,7 +5,9 @@ builds on the same WatchResult.
 """
 from __future__ import annotations
 
+import math
 import tempfile
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -91,6 +93,8 @@ def watch(
     out_dir: Path | None = None,
     use_cache: bool = True,
     on_progress: Callable[[str, float], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> WatchResult:
     """Analyze any video source; returns frames + transcript + metadata.
 
@@ -100,6 +104,21 @@ def watch(
     """
     # Cheap argument checks first: a bad budget should not cost a download.
     _validate_budget(max_frames)
+    for label, val in (("start", start_seconds), ("end", end_seconds)):
+        if val is not None and not math.isfinite(float(val)):
+            raise PerceptionError(
+                f"invalid {label} timestamp {val!r}",
+                code="perceive.invalid_timestamp",
+                fix=f"pass a finite {label} timestamp in seconds",
+            )
+    if (cancel_event is not None and cancel_event.is_set()) or (
+        is_cancelled is not None and is_cancelled()
+    ):
+        raise PerceptionError(
+            "watch cancelled before acquisition",
+            code="perceive.cancelled",
+            fix="retry watch_video if cancellation was unintentional",
+        )
 
     work_dir = Path(out_dir).resolve() if out_dir else Path(tempfile.mkdtemp(prefix="watch-skill-"))
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -163,8 +182,18 @@ def watch(
                 run_ocr=run_ocr,
                 ocr_lang=acq.info.get("language"),  # auto: Arabic video -> Arabic OCR
                 metadata=metadata,
+                cancel_event=cancel_event,
+                is_cancelled=is_cancelled,
             )
 
+        if (cancel_event is not None and cancel_event.is_set()) or (
+            is_cancelled is not None and is_cancelled()
+        ):
+            raise PerceptionError(
+                "watch cancelled before transcription",
+                code="perceive.cancelled",
+                fix="retry watch_video if cancellation was unintentional",
+            )
         progress("transcribing (captions -> local whisper)", 0.7)
         transcript = get_transcript(
             acq.video_path,

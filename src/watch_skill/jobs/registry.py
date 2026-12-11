@@ -43,6 +43,10 @@ class JobContext:
     _heartbeat: Callable[..., bool] = store.heartbeat
     _cancel_requested: Callable[[str], bool] = store.is_cancel_requested
 
+    def is_cancelled(self) -> bool:
+        """Return True when a cancellation has been requested for this job."""
+        return bool(self._cancel_requested(self.job.job_id))
+
     def checkpoint(
         self, stage: JobStage | None = None, progress: float | None = None
     ) -> None:
