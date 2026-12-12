@@ -16,7 +16,7 @@ from pathlib import Path
 from watch_skill.errors import TranscriptionError, WatchSkillError
 from watch_skill.transcribe.types import Segment, Transcript, Word
 
-_WHISPER_TOKENS = ("tokenizer.json", "vocabulary.txt", "vocabulary.json")
+_WHISPER_REQUIRED = ("model.bin", "config.json", "tokenizer.json")
 
 _WHISPER_MODEL_BYTES: dict[str, int] = {
     "tiny": 80 * 1024 * 1024,
@@ -148,25 +148,16 @@ def _hf_hub_cache_dir() -> Path:
 def _has_complete_whisper_files(model_dir: Path) -> bool:
     if not model_dir.is_dir():
         return False
-    bin_file = model_dir / "model.bin"
-    cfg_file = model_dir / "config.json"
-    if not (
-        bin_file.is_file()
-        and bin_file.stat().st_size > 0
-        and cfg_file.is_file()
-        and cfg_file.stat().st_size > 0
-    ):
-        return False
-    return any(
-        (model_dir / tok).is_file() and (model_dir / tok).stat().st_size > 0
-        for tok in _WHISPER_TOKENS
+    return all(
+        (model_dir / req).is_file() and (model_dir / req).stat().st_size > 0
+        for req in _WHISPER_REQUIRED
     )
 
 
-def _local_whisper_ready(size: str) -> bool:
+def _resolve_local_whisper_snapshot(size: str) -> Path | None:
     local_dir = Path(size)
     if local_dir.exists():
-        return _has_complete_whisper_files(local_dir)
+        return local_dir if _has_complete_whisper_files(local_dir) else None
     repo_name = (
         f"models--{size.replace('/', '--')}"
         if "/" in size
@@ -174,21 +165,26 @@ def _local_whisper_ready(size: str) -> bool:
     )
     repo_dir = _hf_hub_cache_dir() / repo_name
     if not repo_dir.is_dir():
-        return False
+        return None
     snapshots_dir = repo_dir / "snapshots"
     refs_main = repo_dir / "refs" / "main"
     if refs_main.is_file():
         try:
             rev = refs_main.read_text(encoding="utf-8").strip()
-            if rev and _has_complete_whisper_files(snapshots_dir / rev):
-                return True
+            snap = snapshots_dir / rev
+            if rev and _has_complete_whisper_files(snap):
+                return snap
         except OSError:
             pass
     if snapshots_dir.is_dir():
         for snap in snapshots_dir.iterdir():
             if _has_complete_whisper_files(snap):
-                return True
-    return False
+                return snap
+    return None
+
+
+def _local_whisper_ready(size: str) -> bool:
+    return _resolve_local_whisper_snapshot(size) is not None
 
 
 def transcribe_local(
@@ -220,10 +216,16 @@ def transcribe_local(
             f"[watch-skill] local whisper: model={size} device={device} ({compute})…",
             file=sys.stderr,
         )
-        from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
-        from watch_skill.policy import Channel, guard_egress  # noqa: PLC0415
+        from watch_skill.health.storage import (  # noqa: PLC0415
+            reserve_storage,
+            rollback_new_children,
+            safe_dir_bytes,
+        )
+        from watch_skill.policy import Channel, get_policy, guard_egress  # noqa: PLC0415
 
-        is_cached = _local_whisper_ready(size)
+        snapshot_dir = _resolve_local_whisper_snapshot(size)
+        is_cached = snapshot_dir is not None
+        offline_source = not get_policy().allow_source_network
         try:
             sig = inspect.signature(WhisperModel)
             supports_local_only = "local_files_only" in sig.parameters or any(
@@ -234,29 +236,54 @@ def transcribe_local(
 
         if not is_cached:
             guard_egress(Channel.SOURCE)
+        if offline_source and not supports_local_only:
+            raise TranscriptionError(
+                "local faster-whisper loader cannot enforce offline local_files_only=True",
+                code="transcribe.offline_loader_unsupported",
+                fix="upgrade `faster-whisper>=1.0` so local_files_only=True is supported, or unset WATCHSKILL_OFFLINE only if network acquisition is authorized",
+            )
         est_whisper_bytes = 0 if is_cached else _WHISPER_MODEL_BYTES.get(size, 150 * 1024 * 1024)
+        repo_name = (
+            f"models--{size.replace('/', '--')}"
+            if "/" in size
+            else f"models--Systran--faster-whisper-{size}"
+        )
+        hub_repo_dir = _hf_hub_cache_dir() / repo_name
+        pre_hub_bytes = safe_dir_bytes(hub_repo_dir)
+        before_hub_entries = (
+            {p.name for p in hub_repo_dir.iterdir()} if hub_repo_dir.is_dir() else set()
+        )
         res_ctx = (
             reserve_storage(estimated_bytes=est_whisper_bytes, purpose="whisper_model_download")
             if est_whisper_bytes > 0
-            else nullcontext()
+            else nullcontext(None)
         )
-        with res_ctx:
+        model_arg = str(snapshot_dir) if snapshot_dir is not None else size
+        with res_ctx as wh_lease:
             if supports_local_only and is_cached:
                 model = WhisperModel(
-                    size, device=device, compute_type=compute, local_files_only=True
+                    model_arg, device=device, compute_type=compute, local_files_only=True
                 )
             elif supports_local_only:
                 try:
                     model = WhisperModel(
-                        size, device=device, compute_type=compute, local_files_only=True
+                        model_arg, device=device, compute_type=compute, local_files_only=True
                     )
                 except Exception:
                     guard_egress(Channel.SOURCE)
                     model = WhisperModel(
-                        size, device=device, compute_type=compute, local_files_only=False
+                        model_arg, device=device, compute_type=compute, local_files_only=False
                     )
             else:
-                model = WhisperModel(size, device=device, compute_type=compute)
+                model = WhisperModel(model_arg, device=device, compute_type=compute)
+            if not is_cached and wh_lease is not None:
+                actual_dl = max(0, safe_dir_bytes(hub_repo_dir) - pre_hub_bytes)
+                if actual_dl > 0:
+                    try:
+                        wh_lease.renew(estimated_bytes=actual_dl, tracked_override=False)
+                    except WatchSkillError:
+                        rollback_new_children(hub_repo_dir, before_hub_entries)
+                        raise
         raw_segments, _info = model.transcribe(
             str(audio_path),
             language=language,

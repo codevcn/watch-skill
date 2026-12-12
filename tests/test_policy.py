@@ -666,3 +666,112 @@ def test_r3_strict_offline_model_caches_and_remote_ollama_url_denial(
     assert recorded_local_flags == [True]
 
     assert attempts_are_empty(no_network)
+
+
+def test_r4_offline_whisper_loader_and_loopback_redirect_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """R4-A05: offline Whisper requires tokenizer.json + local_files_only support,
+    and _ollama_get refuses HTTP redirects to non-loopback targets."""
+    import http.server
+    import socket
+    import threading
+    import types
+
+    from watch_skill.config import reset_settings
+    from watch_skill.errors import PolicyError, TranscriptionError
+    from watch_skill.health import vision_setup
+    from watch_skill.transcribe import local as local_tr
+
+    outbound_hosts: list[str] = []
+    real_create_connection = socket.create_connection
+
+    def guarded_connect(address, *args, **kwargs):
+        host = str(address[0]) if isinstance(address, tuple) else ""
+        if host not in {"127.0.0.1", "::1", "localhost"}:
+            outbound_hosts.append(f"tcp:{host}")
+            raise AssertionError(f"outbound connection attempted offline: {address}")
+        return real_create_connection(address, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "create_connection", guarded_connect)
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(tmp_path / "r4_policy_data"))
+    monkeypatch.setenv("WATCHSKILL_OFFLINE", "1")
+    monkeypatch.setenv("WATCHSKILL_WHISPER_DEVICE", "cpu")
+    reset_settings()
+
+    fake_hub = tmp_path / "hf_hub"
+    snap = fake_hub / "models--Systran--faster-whisper-tiny" / "snapshots" / "rev1"
+    snap.mkdir(parents=True)
+    (snap / "model.bin").write_bytes(b"weights")
+    (snap / "config.json").write_text("{}", encoding="utf-8")
+    (snap / "vocabulary.txt").write_text("vocab", encoding="utf-8")  # no tokenizer.json!
+    monkeypatch.setenv("HF_HUB_CACHE", str(fake_hub))
+
+    audio_stub = tmp_path / "clip.wav"
+    audio_stub.write_bytes(b"RIFF")
+
+    # 1. Missing tokenizer.json must fail closed via PolicyError even if vocabulary.txt exists.
+    ctor_calls: list[dict] = []
+
+    class _RecordingWhisper:
+        def __init__(self, size_or_path, device="cpu", compute_type="int8", local_files_only=False):
+            ctor_calls.append({"size": size_or_path, "local_files_only": local_files_only})
+
+        def transcribe(self, *_a, **_kw):
+            return [], None
+
+    monkeypatch.setitem(__import__("sys").modules, "faster_whisper", types.SimpleNamespace(WhisperModel=_RecordingWhisper))
+    with pytest.raises(PolicyError) as tok_err:
+        local_tr.transcribe_local(audio_stub, model_size="tiny")
+    assert tok_err.value.code == "policy.source_acquisition_denied"
+    assert ctor_calls == []
+
+    # 2. Complete cache + WhisperModel without local_files_only must refuse offline fallback.
+    (snap / "tokenizer.json").write_text("{}", encoding="utf-8")
+    legacy_calls: list[str] = []
+
+    class _LegacyWhisperNoLocalFlag:
+        def __init__(self, size_or_path, device="cpu", compute_type="int8"):
+            legacy_calls.append(str(size_or_path))
+
+        def transcribe(self, *_a, **_kw):
+            return [], None
+
+    monkeypatch.setitem(__import__("sys").modules, "faster_whisper", types.SimpleNamespace(WhisperModel=_LegacyWhisperNoLocalFlag))
+    with pytest.raises(TranscriptionError) as unsupported_err:
+        local_tr.transcribe_local(audio_stub, model_size="tiny")
+    assert unsupported_err.value.code == "transcribe.offline_loader_unsupported"
+    assert legacy_calls == []
+
+    # 3. Complete local cache + local_files_only-capable WhisperModel runs offline cleanly.
+    monkeypatch.setitem(__import__("sys").modules, "faster_whisper", types.SimpleNamespace(WhisperModel=_RecordingWhisper))
+    tr_ok = local_tr.transcribe_local(audio_stub, model_size="tiny")
+    assert tr_ok.segments == []
+    assert len(ctor_calls) == 1
+    assert ctor_calls[0]["local_files_only"] is True
+    assert Path(ctor_calls[0]["size"]).resolve() == snap.resolve()
+
+    # 4. Loopback HTTP redirect to external host must be stopped by policy BEFORE external socket open.
+    class _RedirectToRemote(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", "http://remote-redirect.example:11434/api/tags")
+            self.end_headers()
+
+        def log_message(self, *_args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectToRemote)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        local_redirect_url = f"http://127.0.0.1:{server.server_port}"
+        with pytest.raises(PolicyError) as redir_err:
+            vision_setup._ollama_get(local_redirect_url, "/api/tags", timeout=2.0)
+        assert redir_err.value.code.startswith("policy.")
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=2.0)
+
+    assert outbound_hosts == []

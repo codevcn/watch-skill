@@ -15,6 +15,7 @@ learned from that, encoded here:
 """
 from __future__ import annotations
 
+import inspect
 import shutil
 import subprocess
 import sys
@@ -39,7 +40,16 @@ def ollama_alive(base_url: str, timeout: float = 3.0) -> bool:
     if _alive_until.get(base_url, 0.0) > now:
         return True
     try:
-        response = httpx.get(f"{base_url.rstrip('/')}/api/version", timeout=timeout)
+        url = f"{base_url.rstrip('/')}/api/version"
+        try:
+            sig = inspect.signature(httpx.get)
+            supports_redir = "follow_redirects" in sig.parameters
+        except (TypeError, ValueError):
+            supports_redir = False
+        if supports_redir:
+            response = httpx.get(url, timeout=timeout, follow_redirects=False)
+        else:
+            response = httpx.get(url, timeout=timeout)
         response.raise_for_status()
     except httpx.HTTPError:
         return False

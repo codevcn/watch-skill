@@ -239,8 +239,17 @@ def _ollama_get(base_url: str, route: str, timeout: float = 3.0) -> dict | None:
 
     guard_provider_url(base_url, provider="ollama")
     url = base_url.rstrip("/") + route
+
+    class _GuardedRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            # Re-check policy on every redirect target so a loopback service
+            # cannot bounce an offline probe off-host.
+            guard_provider_url(newurl, provider="ollama")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    opener = urllib.request.build_opener(_GuardedRedirectHandler())
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310
+        with opener.open(url, timeout=timeout) as resp:  # noqa: S310
             return json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, OSError, ValueError, TimeoutError):
         return None
