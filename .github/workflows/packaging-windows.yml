@@ -40,114 +40,23 @@ jobs:
       - name: Build Standalone onedir Distribution
         run: uv run pyinstaller --clean packaging/watch-skill.spec
 
-      - name: Smoke test built executable (CLI + MCP stdio handshake)
+      - name: "Smoke test built executable (Model-Enabled CLI + MCP stdio + REST E2E)"
         shell: pwsh
         run: |
           $exe = "./dist/watch-skill/watch-skill.exe"
           if (-not (Test-Path $exe)) { throw "Built executable not found at $exe" }
           if (-not (Test-Path "./dist/watch-skill/_internal")) { throw "PyInstaller _internal directory not found" }
 
-          $ver = (& $exe --version).Trim()
-          if ($LASTEXITCODE -ne 0) { throw "--version failed with exit code $LASTEXITCODE" }
-          Write-Host "Built version: $ver"
-          $expected = (uv run python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])").Trim()
-          if ($ver -ne $expected) {
-            Write-Error "Version mismatch: expected '$expected', got '$ver'"
-            exit 1
-          }
-          & $exe doctor --json | Out-Null
-          & $exe config list --json | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "config list --json failed with exit code $LASTEXITCODE" }
-          & $exe --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "--help failed with exit code $LASTEXITCODE" }
-          & $exe update --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "update --help failed with exit code $LASTEXITCODE" }
-          & $exe serve --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "serve --help failed with exit code $LASTEXITCODE" }
-
-          # Verify frozen MCP server starts over stdio and exposes the exact 23 tools
           $env:PYTHONUTF8 = "1"
-          uv run python -c @"
-          import asyncio, json, pathlib, socket, subprocess, tempfile, time
-          import urllib.request
-          from fastmcp import Client
-          from fastmcp.client.transports import StdioTransport
-
-          exe = str(pathlib.Path('./dist/watch-skill/watch-skill.exe').resolve())
-          expected_23 = {
-              "watch_video", "ask_video", "get_moment", "get_video_info", "get_timeline",
-              "summarize_video", "compare_videos", "search_videos", "list_videos",
-              "watch_batch", "generate_viewer", "extract_chapters", "extract_bug_report",
-              "analyze_hook", "library_synthesize", "library_overview", "report_mistake",
-              "stats", "check_source", "execution_plan", "get_status", "cancel_job", "doctor",
-          }
-
-          async def main():
-              async with Client(StdioTransport(command=exe, args=['serve'])) as client:
-                  tools = await client.list_tools()
-                  by_name = {t.name: t for t in tools}
-                  assert len(tools) == 23, f'expected 23 tools, got {len(tools)}'
-                  assert set(by_name) == expected_23, f'tool mismatch: {set(by_name) ^ expected_23}'
-                  wv = set(by_name['watch_video'].inputSchema.get('properties', {}).keys())
-                  for k in ('resolution', 'timestamps', 'transcript_only', 'cloud_stt'):
-                      assert k in wv, f'missing {k} in watch_video schema'
-                  gm = set(by_name['get_moment'].inputSchema.get('properties', {}).keys())
-                  assert 'max_frames' in gm, 'missing max_frames in get_moment schema'
-                  print(f'Frozen MCP stdio handshake OK: {len(tools)} exact tools registered')
-
-          asyncio.run(main())
-
-          # Frozen video E2E + REST API smoke under isolated data dir + offline mode
-          with tempfile.TemporaryDirectory(prefix='ws-ci-frozen-') as td:
-              tp = pathlib.Path(td)
-              clip = tp / 'smoke.mp4'
-              empty_env = tp / 'empty.env'
-              empty_env.write_text('', encoding='utf-8')
-              ff = 'ffmpeg'
-              subprocess.run(
-                  [ff, '-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=10:duration=2',
-                   '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
-                   '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', str(clip)],
-                  check=True, capture_output=True,
-              )
-              env = dict(**__import__('os').environ)
-              env['WATCHSKILL_DATA_DIR'] = str(tp / 'data')
-              env['WATCHSKILL_GLOBAL_ENV_FILE'] = str(empty_env)
-              env['WATCHSKILL_OFFLINE'] = '1'
-              w_out = json.loads(subprocess.check_output([exe, 'watch', str(clip), '--no-ocr', '--json'], cwd=td, env=env, text=True))
-              vid = w_out['video_id']
-              for cmd_args in (
-                  ['info', vid, '--json'],
-                  ['timeline', vid, '--json'],
-                  ['summarize', vid, '--json'],
-                  ['ask', vid, 'What happens in the video?', '--json'],
-                  ['moment', vid, '1', '--json'],
-              ):
-                  payload = json.loads(subprocess.check_output([exe, *cmd_args], cwd=td, env=env, text=True))
-                  assert payload['ok'] is True, f'failed frozen command: {cmd_args}'
-              with socket.socket() as s:
-                  s.bind(('127.0.0.1', 0))
-                  port = s.getsockname()[1]
-              proc = subprocess.Popen([exe, 'api', '--host', '127.0.0.1', '--port', str(port)], cwd=td, env=env)
-              try:
-                  deadline = time.monotonic() + 20.0
-                  while time.monotonic() < deadline:
-                      try:
-                          with urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=2) as r:
-                              assert r.status == 200
-                          with urllib.request.urlopen(f'http://127.0.0.1:{port}/openapi.json', timeout=2) as r2:
-                              assert r2.status == 200
-                          break
-                      except Exception:
-                          time.sleep(0.3)
-                  else:
-                      raise AssertionError('Frozen REST API did not answer /health')
-              finally:
-                  proc.terminate()
-                  proc.wait(timeout=10)
-              print('Frozen video + REST E2E smoke OK')
-          "@
-          if ($LASTEXITCODE -ne 0) { throw "Frozen MCP/video E2E smoke failed" }
+          $runnerModels = Join-Path $env:RUNNER_TEMP "ws-ci-models"
+          $runnerHf = Join-Path $env:RUNNER_TEMP "ws-ci-hf"
+          uv run python scripts/verify_frozen_e2e.py `
+            --exe $exe `
+            --models-cache-dir $runnerModels `
+            --hf-home $runnerHf `
+            --provision-models `
+            --json-out ./dist/frozen-e2e-build.json
+          if ($LASTEXITCODE -ne 0) { throw "Frozen model-enabled E2E smoke failed" }
 
       - name: Compile Windows Installer and Standalone Uninstaller
         shell: pwsh
@@ -156,11 +65,54 @@ jobs:
           iscc /DMyAppVersion=$ver packaging/windows/watch-skill-installer.iss
           iscc /DMyAppVersion=$ver packaging/windows/watch-skill-uninstaller.iss
 
-      - name: E2E Test Installer and Standalone Uninstaller
+      - name: "Scenario 1: Clean Install, Model-Enabled E2E, and Uninstall"
         shell: pwsh
         run: |
-          # 0. Setup pre-existing unmanaged skill in Claude (no marker) + stale managed v1.x skills in Gemini
-          #    PLUS simulated v1.5.14 install + persistent user data sentinels (.watch-skill)
+          $appDir = "$env:LOCALAPPDATA\Programs\watch-skill"
+          $appExe = "$appDir\watch-skill.exe"
+          $appInternal = "$appDir\_internal"
+          $userDataDir = "$env:USERPROFILE\.watch-skill"
+          $regUninstallPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{B1884C62-97DE-4B22-8302-3D79DC7BD6F2}_is1'
+
+          if (Test-Path $appDir) { throw "Pre-clean invariant failed: $appDir already exists before Clean Install" }
+          if (Test-Path $regUninstallPath) { throw "Pre-clean invariant failed: Uninstall key already exists before Clean Install" }
+
+          Start-Process -FilePath "./dist/watch-skill-installer.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES" -Wait
+
+          if (-not (Test-Path $appExe)) { throw "Installed binary not found at $appExe" }
+          if (-not (Test-Path $appInternal)) { throw "Installed _internal directory not found at $appInternal" }
+          $installedRegVer = (Get-ItemProperty -Path $regUninstallPath -Name "DisplayVersion").DisplayVersion
+          if (-not $installedRegVer.StartsWith("2.")) { throw "Expected 2.x DisplayVersion on clean install, got '$installedRegVer'" }
+          $regPath = (Get-ItemProperty -Path 'HKCU:\Environment' -Name Path).Path
+          if (-not $regPath.Contains("watch-skill")) { throw "PATH not updated in HKCU Environment on clean install" }
+          if (-not (Test-Path "$env:USERPROFILE\.gemini\config\skills\watch\.watch-skill-managed")) { throw "Gemini watch skill marker missing on clean install" }
+          if (-not (Test-Path "$env:USERPROFILE\.claude\skills\watch\.watch-skill-managed")) { throw "Claude watch skill marker missing on clean install" }
+
+          $env:PYTHONUTF8 = "1"
+          $runnerModels = Join-Path $env:RUNNER_TEMP "ws-ci-models"
+          $runnerHf = Join-Path $env:RUNNER_TEMP "ws-ci-hf"
+          uv run python scripts/verify_frozen_e2e.py `
+            --exe $appExe `
+            --models-cache-dir $runnerModels `
+            --hf-home $runnerHf `
+            --skip-provision `
+            --json-out ./dist/frozen-e2e-installed.json
+          if ($LASTEXITCODE -ne 0) { throw "Installed clean-install frozen E2E failed" }
+
+          Start-Process -FilePath "./dist/watch-skill-uninstaller.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES" -Wait
+          if (Test-Path $appInternal) { throw "Clean-install uninstall left _internal behind" }
+          if (Test-Path $appDir) { throw "Clean-install uninstall left appDir behind" }
+          $regPathAfterClean = (Get-ItemProperty -Path 'HKCU:\Environment' -Name Path).Path
+          if ($regPathAfterClean.Contains("watch-skill")) { throw "Clean-install uninstall left PATH entry behind" }
+          if (Test-Path "$env:USERPROFILE\.gemini\config\skills\watch") { throw "Clean-install uninstall left Gemini watch skill behind" }
+          if (Test-Path "$env:USERPROFILE\.claude\skills\watch") { throw "Clean-install uninstall left Claude watch skill behind" }
+
+          # Idempotent standalone uninstaller check
+          Start-Process -FilePath "./dist/watch-skill-uninstaller.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES" -Wait
+
+      - name: "Scenario 2: Upgrade from Legacy v1.5.14 and Preserve User Data & DB"
+        shell: pwsh
+        run: |
           $appDir = "$env:LOCALAPPDATA\Programs\watch-skill"
           New-Item -ItemType Directory -Force -Path "$appDir\_internal" | Out-Null
           "legacy v1.5.14 dll" | Set-Content "$appDir\_internal\legacy_v1514.dll" -NoNewline
@@ -171,10 +123,35 @@ jobs:
           Set-ItemProperty -Path $legacyRegPath -Name "InstallLocation" -Value $appDir
 
           $userDataDir = "$env:USERPROFILE\.watch-skill"
-          New-Item -ItemType Directory -Force -Path "$userDataDir\frames\sentinel_vid" | Out-Null
+          $sentinelFrames = "$userDataDir\frames\sentinel_vid"
+          New-Item -ItemType Directory -Force -Path $sentinelFrames | Out-Null
           "WATCHSKILL_TEST_SENTINEL=keep_on_upgrade`n" | Set-Content "$userDataDir\.env" -NoNewline
-          "sqlite-sentinel-db" | Set-Content "$userDataDir\index.db" -NoNewline
-          "frame-sentinel-jpg" | Set-Content "$userDataDir\frames\sentinel_vid\f0.jpg" -NoNewline
+          "frame-sentinel-jpg" | Set-Content "$sentinelFrames\f0.jpg" -NoNewline
+
+          $env:PYTHONUTF8 = "1"
+          uv run python -c @"
+          import os, sqlite3
+          from pathlib import Path
+          from watch_skill.config import reset_settings
+          from watch_skill.index.db import connect
+
+          data_dir = Path(os.environ['USERPROFILE']) / '.watch-skill'
+          os.environ['WATCHSKILL_DATA_DIR'] = str(data_dir)
+          reset_settings()
+          conn = connect()
+          with conn:
+              conn.execute(
+                  'INSERT INTO videos (id, source, title, duration_seconds, frames_dir) VALUES (?, ?, ?, ?, ?)',
+                  ('sentinel_vid', 'C:/legacy/sentinel.mp4', 'Legacy Sentinel Video', 12.5, str(data_dir / 'frames' / 'sentinel_vid')),
+              )
+          conn.close()
+          ro = sqlite3.connect(f'file:{(data_dir / "index.db").as_posix()}?mode=ro', uri=True)
+          chk = ro.execute('PRAGMA integrity_check').fetchone()[0]
+          cnt = ro.execute("SELECT COUNT(*) FROM videos WHERE id='sentinel_vid'").fetchone()[0]
+          ro.close()
+          assert chk == 'ok' and cnt == 1, f'pre-upgrade DB seed check failed: {chk}, {cnt}'
+          "@
+          if ($LASTEXITCODE -ne 0) { throw "Failed seeding valid legacy SQLite index.db" }
 
           $claudeSkillDir = "$env:USERPROFILE\.claude\skills\watch-video-cli"
           New-Item -ItemType Directory -Force -Path $claudeSkillDir | Out-Null
@@ -190,51 +167,40 @@ jobs:
           "legacy managed extra" | Set-Content (Join-Path $legacyManagedExtra "SKILL.md") -NoNewline
           "managed-by-watch-skill" | Set-Content (Join-Path $legacyManagedExtra ".watch-skill-managed") -NoNewline
 
-          # 1. Test Silent Installation
           Start-Process -FilePath "./dist/watch-skill-installer.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES" -Wait
 
-          # 2. Verify installed onedir layout, upgrade cleanup, preserved user data, and binary
           $appExe = "$appDir\watch-skill.exe"
           $appInternal = "$appDir\_internal"
           if (Test-Path "$appInternal\legacy_v1514.dll") { throw "Stale v1.5.14 _internal file was not removed on upgrade" }
           $upgradedVer = (Get-ItemProperty -Path $legacyRegPath -Name "DisplayVersion").DisplayVersion
           if (-not $upgradedVer.StartsWith("2.")) { throw "Expected upgraded DisplayVersion 2.x in Uninstall registry, got '$upgradedVer'" }
           if ((Get-Content "$userDataDir\.env" -Raw) -ne "WATCHSKILL_TEST_SENTINEL=keep_on_upgrade`n") { throw "User .env was altered during v1.5.14 -> 2.0 upgrade" }
-          if ((Get-Content "$userDataDir\index.db" -Raw) -ne "sqlite-sentinel-db") { throw "User index.db was altered during v1.5.14 -> 2.0 upgrade" }
-          if ((Get-Content "$userDataDir\frames\sentinel_vid\f0.jpg" -Raw) -ne "frame-sentinel-jpg") { throw "User frames were altered during v1.5.14 -> 2.0 upgrade" }
-          if (-not (Test-Path $appExe)) { throw "Installed binary not found at $appExe" }
-          if (-not (Test-Path $appInternal)) { throw "Installed _internal directory not found at $appInternal" }
-          $instVer = (& $appExe --version).Trim()
-          if ($LASTEXITCODE -ne 0) { throw "Installed --version failed with exit code $LASTEXITCODE" }
-          Write-Host "Installed binary version: $instVer"
-          & $appExe doctor --json | Out-Null
-          & $appExe update --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "Installed update --help failed with exit code $LASTEXITCODE" }
-          & $appExe serve --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "Installed serve --help failed with exit code $LASTEXITCODE" }
-
-          # Verify Registry PATH
-          $regPath = (Get-ItemProperty -Path 'HKCU:\Environment' -Name Path).Path
-          if (-not $regPath.Contains("watch-skill")) { throw "PATH not updated in HKCU Environment" }
-
-          # Verify consolidated `watch` skill is deployed and stale managed v1.x skills were cleaned up
-          $geminiWatchMarker = "$env:USERPROFILE\.gemini\config\skills\watch\.watch-skill-managed"
-          if (-not (Test-Path $geminiWatchMarker)) { throw "Gemini watch skill marker missing" }
-          $claudeWatchMarker = "$env:USERPROFILE\.claude\skills\watch\.watch-skill-managed"
-          if (-not (Test-Path $claudeWatchMarker)) { throw "Claude watch skill marker missing" }
+          if ((Get-Content "$sentinelFrames\f0.jpg" -Raw) -ne "frame-sentinel-jpg") { throw "User frames were altered during v1.5.14 -> 2.0 upgrade" }
+          if (-not (Test-Path "$env:USERPROFILE\.gemini\config\skills\watch\.watch-skill-managed")) { throw "Gemini watch skill marker missing after upgrade" }
+          if (-not (Test-Path "$env:USERPROFILE\.claude\skills\watch\.watch-skill-managed")) { throw "Claude watch skill marker missing after upgrade" }
           if (Test-Path $legacyManagedCli) { throw "Managed watch-video-cli should be removed by 2.0 installer" }
           if (Test-Path $legacyManagedExtra) { throw "Managed watch-video-extra should be removed by 2.0 installer" }
+          if (Test-Path (Join-Path $claudeSkillDir ".watch-skill-managed")) { throw "Unmanaged Claude skill should NOT have received marker" }
+          if ((Get-Content (Join-Path $claudeSkillDir "SKILL.md") -Raw) -ne "user sentinel unmanaged skill content") { throw "Unmanaged Claude skill content was corrupted" }
 
-          # Verify Claude pre-existing unmanaged skill was NOT corrupted or marked
-          $claudeMarker = Join-Path $claudeSkillDir ".watch-skill-managed"
-          if (Test-Path $claudeMarker) { throw "Unmanaged Claude skill should NOT have received marker" }
-          $claudeContent = Get-Content (Join-Path $claudeSkillDir "SKILL.md") -Raw
-          if ($claudeContent -ne "user sentinel unmanaged skill content") { throw "Unmanaged Claude skill content was corrupted" }
+          $env:PYTHONUTF8 = "1"
+          $env:WS_APP_EXE = $appExe
+          uv run python -c @'
+          import json, os, sqlite3, subprocess
+          from pathlib import Path
+          db = Path(os.environ['USERPROFILE']) / '.watch-skill' / 'index.db'
+          ro = sqlite3.connect(f'file:{db.as_posix()}?mode=ro', uri=True)
+          assert ro.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+          assert ro.execute("SELECT title FROM videos WHERE id='sentinel_vid'").fetchone()[0] == 'Legacy Sentinel Video'
+          ro.close()
+          out = json.loads(subprocess.check_output([os.environ['WS_APP_EXE'], 'list', '--json'], text=True))
+          items = out.get('data', {}).get('items', [])
+          assert any(v.get('id') == 'sentinel_vid' for v in items), f'list --json lost sentinel_vid: {out}'
+          '@
+          if ($LASTEXITCODE -ne 0) { throw "Post-upgrade SQLite integrity or list --json verification failed" }
 
-          # 3. Test Standalone Uninstaller
           Start-Process -FilePath "./dist/watch-skill-uninstaller.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES" -Wait
 
-          # Verify uninstallation (including complete removal of _internal and managed skills)
           if (Test-Path $appInternal) { throw "App _internal dir still exists after uninstall" }
           if (Test-Path $appDir) { throw "App dir still exists after uninstall" }
           $regPathAfter = (Get-ItemProperty -Path 'HKCU:\Environment' -Name Path).Path
@@ -243,20 +209,22 @@ jobs:
           if (Test-Path "$env:USERPROFILE\.gemini\config\skills\watch-video-cli") { throw "Gemini watch-video-cli skill directory still exists after uninstall" }
           if (Test-Path "$env:USERPROFILE\.claude\skills\watch") { throw "Claude watch skill directory still exists after uninstall" }
 
-          # Verify persistent user data & unmanaged Claude skill were PRESERVED after uninstall
           if ((Get-Content "$userDataDir\.env" -Raw) -ne "WATCHSKILL_TEST_SENTINEL=keep_on_upgrade`n") { throw "User .env was altered/deleted on uninstall" }
-          if ((Get-Content "$userDataDir\index.db" -Raw) -ne "sqlite-sentinel-db") { throw "User index.db was altered/deleted on uninstall" }
-          if ((Get-Content "$userDataDir\frames\sentinel_vid\f0.jpg" -Raw) -ne "frame-sentinel-jpg") { throw "User frames were altered/deleted on uninstall" }
-          if (-not (Test-Path (Join-Path $claudeSkillDir "SKILL.md"))) { throw "Unmanaged Claude skill was incorrectly deleted on uninstall" }
-          $claudeContentAfter = Get-Content (Join-Path $claudeSkillDir "SKILL.md") -Raw
-          if ($claudeContentAfter -ne "user sentinel unmanaged skill content") { throw "Unmanaged Claude skill content altered on uninstall" }
+          if ((Get-Content "$sentinelFrames\f0.jpg" -Raw) -ne "frame-sentinel-jpg") { throw "User frames were altered/deleted on uninstall" }
+          if ((Get-Content (Join-Path $claudeSkillDir "SKILL.md") -Raw) -ne "user sentinel unmanaged skill content") { throw "Unmanaged Claude skill content altered on uninstall" }
+          uv run python -c @"
+          import os, sqlite3
+          from pathlib import Path
+          db = Path(os.environ['USERPROFILE']) / '.watch-skill' / 'index.db'
+          ro = sqlite3.connect(f'file:{db.as_posix()}?mode=ro', uri=True)
+          assert ro.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+          assert ro.execute("SELECT title FROM videos WHERE id='sentinel_vid'").fetchone()[0] == 'Legacy Sentinel Video'
+          ro.close()
+          "@
+          if ($LASTEXITCODE -ne 0) { throw "Post-uninstall SQLite integrity check failed" }
 
-          # Cleanup CI sentinels
           Remove-Item -Recurse -Force $claudeSkillDir
           Remove-Item -Recurse -Force $userDataDir
-
-          # 4. Idempotent test: run standalone uninstaller again
-          Start-Process -FilePath "./dist/watch-skill-uninstaller.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES" -Wait
 
       - name: Generate Checksums
         shell: pwsh

@@ -215,6 +215,8 @@ def test_r2_pyinstaller_spec_bundles_whisper_vad_and_surfaces_api() -> None:
 def test_r3_packaging_windows_workflow_contract() -> None:
     """R3-A07: Windows CI packaging workflow must sync --extra all, check exact 23 MCP tools, run frozen video E2E, and test v1.5.14 upgrade preservation."""
     wf_text = (REPO / ".github" / "workflows" / "packaging-windows.yml").read_text(encoding="utf-8")
+    e2e_text = (REPO / "scripts" / "verify_frozen_e2e.py").read_text(encoding="utf-8")
+    contract_text = wf_text + "\n" + e2e_text
     assert "uv sync --extra all --group dev" in wf_text
     assert "--extra cli --extra mcp" not in wf_text
     for tool_name in (
@@ -224,8 +226,21 @@ def test_r3_packaging_windows_workflow_contract() -> None:
         "analyze_hook", "library_synthesize", "library_overview", "report_mistake",
         "stats", "check_source", "execution_plan", "get_status", "cancel_job", "doctor",
     ):
-        assert tool_name in wf_text, f"missing exact 23-tool check entry: {tool_name}"
-    assert "set(by_name) == expected_23" in wf_text
+        assert tool_name in contract_text, f"missing exact 23-tool check entry: {tool_name}"
+    assert "set(by_name) == expected_23" in contract_text or "set(by_name) == EXPECTED_23_TOOLS" in contract_text
     assert "1.5.14" in wf_text
-    assert "WATCHSKILL_OFFLINE" in wf_text
-    assert "/openapi.json" in wf_text
+    assert "WATCHSKILL_OFFLINE" in contract_text
+    assert "/openapi.json" in contract_text
+
+
+def test_r4_packaging_windows_model_enabled_and_two_scenarios() -> None:
+    """R4-A07: CI workflow must provision models and run model-enabled frozen E2E
+    (no --no-ocr bypass), plus separate Clean-Install and Legacy-Upgrade scenarios."""
+    wf_text = (REPO / ".github" / "workflows" / "packaging-windows.yml").read_text(encoding="utf-8")
+    assert "scripts/verify_frozen_e2e.py" in wf_text
+    assert "--no-ocr" not in wf_text, "CI frozen smoke must run real OCR, not --no-ocr"
+    assert "--provision-models" in wf_text
+    assert "Scenario 1: Clean Install" in wf_text
+    assert "Scenario 2: Upgrade from Legacy v1.5.14" in wf_text
+    assert "sqlite3" in wf_text or "PRAGMA integrity_check" in wf_text
+    assert (REPO / "scripts" / "verify_frozen_e2e.py").is_file()
