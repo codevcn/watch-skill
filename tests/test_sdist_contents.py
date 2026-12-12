@@ -210,3 +210,22 @@ def test_r2_pyinstaller_spec_bundles_whisper_vad_and_surfaces_api() -> None:
     assert '"ctranslate2"' in spec_text
     assert '"watch_skill.surfaces.api"' in spec_text
     assert '"fastapi"' in spec_text
+
+
+def test_r3_packaging_windows_workflow_contract() -> None:
+    """R3-A07: Windows CI packaging workflow must sync --extra all, check exact 23 MCP tools, run frozen video E2E, and test v1.5.14 upgrade preservation."""
+    wf_text = (REPO / ".github" / "workflows" / "packaging-windows.yml").read_text(encoding="utf-8")
+    assert "uv sync --extra all --group dev" in wf_text
+    assert "--extra cli --extra mcp" not in wf_text
+    for tool_name in (
+        "watch_video", "ask_video", "get_moment", "get_video_info", "get_timeline",
+        "summarize_video", "compare_videos", "search_videos", "list_videos",
+        "watch_batch", "generate_viewer", "extract_chapters", "extract_bug_report",
+        "analyze_hook", "library_synthesize", "library_overview", "report_mistake",
+        "stats", "check_source", "execution_plan", "get_status", "cancel_job", "doctor",
+    ):
+        assert tool_name in wf_text, f"missing exact 23-tool check entry: {tool_name}"
+    assert "set(by_name) == expected_23" in wf_text
+    assert "1.5.14" in wf_text
+    assert "WATCHSKILL_OFFLINE" in wf_text
+    assert "/openapi.json" in wf_text

@@ -24,11 +24,11 @@ jobs:
       - name: Set up Python
         run: uv python install 3.11
 
-      - name: Install dependencies with packaging extra and dev group
-        run: uv sync --extra cli --extra mcp --group dev
+      - name: Install dependencies with full engine extras and dev group
+        run: uv sync --extra all --group dev
 
-      - name: Run unit, bootstrap, contract, MCP, and update tests
-        run: uv run pytest tests/surfaces/test_cli_config.py tests/surfaces/test_cli_moment.py tests/surfaces/test_cli_json_contract.py tests/surfaces/test_cli_update.py tests/surfaces/test_mcp_server.py tests/health/test_ffmpeg_bootstrap.py tests/health/test_agents_setup.py tests/test_update.py
+      - name: Run packaging, unit, bootstrap, contract, MCP, REST, and update tests
+        run: uv run pytest tests/test_sdist_contents.py tests/surfaces/test_cli_config.py tests/surfaces/test_cli_moment.py tests/surfaces/test_cli_json_contract.py tests/surfaces/test_cli_update.py tests/surfaces/test_mcp_server.py tests/surfaces/test_api.py tests/health/test_ffmpeg_bootstrap.py tests/health/test_agents_setup.py tests/test_update.py
 
       - name: Install PyInstaller and Inno Setup
         shell: pwsh
@@ -65,32 +65,89 @@ jobs:
           & $exe serve --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "serve --help failed with exit code $LASTEXITCODE" }
 
-          # Verify frozen MCP server starts over stdio and exposes all 23 tools
+          # Verify frozen MCP server starts over stdio and exposes the exact 23 tools
           $env:PYTHONUTF8 = "1"
           uv run python -c @"
-          import asyncio, pathlib
+          import asyncio, json, pathlib, socket, subprocess, tempfile, time
+          import urllib.request
           from fastmcp import Client
           from fastmcp.client.transports import StdioTransport
 
           exe = str(pathlib.Path('./dist/watch-skill/watch-skill.exe').resolve())
+          expected_23 = {
+              "watch_video", "ask_video", "get_moment", "get_video_info", "get_timeline",
+              "summarize_video", "compare_videos", "search_videos", "list_videos",
+              "watch_batch", "generate_viewer", "extract_chapters", "extract_bug_report",
+              "analyze_hook", "library_synthesize", "library_overview", "report_mistake",
+              "stats", "check_source", "execution_plan", "get_status", "cancel_job", "doctor",
+          }
 
           async def main():
               async with Client(StdioTransport(command=exe, args=['serve'])) as client:
                   tools = await client.list_tools()
-                  assert len(tools) == 23, f'expected 23 tools, got {len(tools)}'
                   by_name = {t.name: t for t in tools}
+                  assert len(tools) == 23, f'expected 23 tools, got {len(tools)}'
+                  assert set(by_name) == expected_23, f'tool mismatch: {set(by_name) ^ expected_23}'
                   wv = set(by_name['watch_video'].inputSchema.get('properties', {}).keys())
                   for k in ('resolution', 'timestamps', 'transcript_only', 'cloud_stt'):
                       assert k in wv, f'missing {k} in watch_video schema'
                   gm = set(by_name['get_moment'].inputSchema.get('properties', {}).keys())
                   assert 'max_frames' in gm, 'missing max_frames in get_moment schema'
-                  for k in ('get_video_info', 'get_timeline', 'summarize_video', 'compare_videos'):
-                      assert k in by_name, f'missing {k} in frozen MCP tools'
-                  print(f'Frozen MCP stdio handshake OK: {len(tools)} tools registered')
+                  print(f'Frozen MCP stdio handshake OK: {len(tools)} exact tools registered')
 
           asyncio.run(main())
+
+          # Frozen video E2E + REST API smoke under isolated data dir + offline mode
+          with tempfile.TemporaryDirectory(prefix='ws-ci-frozen-') as td:
+              tp = pathlib.Path(td)
+              clip = tp / 'smoke.mp4'
+              empty_env = tp / 'empty.env'
+              empty_env.write_text('', encoding='utf-8')
+              ff = 'ffmpeg'
+              subprocess.run(
+                  [ff, '-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=10:duration=2',
+                   '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+                   '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', str(clip)],
+                  check=True, capture_output=True,
+              )
+              env = dict(**__import__('os').environ)
+              env['WATCHSKILL_DATA_DIR'] = str(tp / 'data')
+              env['WATCHSKILL_GLOBAL_ENV_FILE'] = str(empty_env)
+              env['WATCHSKILL_OFFLINE'] = '1'
+              w_out = json.loads(subprocess.check_output([exe, 'watch', str(clip), '--no-ocr', '--json'], cwd=td, env=env, text=True))
+              vid = w_out['video_id']
+              for cmd_args in (
+                  ['info', vid, '--json'],
+                  ['timeline', vid, '--json'],
+                  ['summarize', vid, '--json'],
+                  ['ask', vid, 'What happens in the video?', '--json'],
+                  ['moment', vid, '1', '--json'],
+              ):
+                  payload = json.loads(subprocess.check_output([exe, *cmd_args], cwd=td, env=env, text=True))
+                  assert payload['ok'] is True, f'failed frozen command: {cmd_args}'
+              with socket.socket() as s:
+                  s.bind(('127.0.0.1', 0))
+                  port = s.getsockname()[1]
+              proc = subprocess.Popen([exe, 'api', '--host', '127.0.0.1', '--port', str(port)], cwd=td, env=env)
+              try:
+                  deadline = time.monotonic() + 20.0
+                  while time.monotonic() < deadline:
+                      try:
+                          with urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=2) as r:
+                              assert r.status == 200
+                          with urllib.request.urlopen(f'http://127.0.0.1:{port}/openapi.json', timeout=2) as r2:
+                              assert r2.status == 200
+                          break
+                      except Exception:
+                          time.sleep(0.3)
+                  else:
+                      raise AssertionError('Frozen REST API did not answer /health')
+              finally:
+                  proc.terminate()
+                  proc.wait(timeout=10)
+              print('Frozen video + REST E2E smoke OK')
           "@
-          if ($LASTEXITCODE -ne 0) { throw "MCP stdio handshake failed" }
+          if ($LASTEXITCODE -ne 0) { throw "Frozen MCP/video E2E smoke failed" }
 
       - name: Compile Windows Installer and Standalone Uninstaller
         shell: pwsh
@@ -103,6 +160,22 @@ jobs:
         shell: pwsh
         run: |
           # 0. Setup pre-existing unmanaged skill in Claude (no marker) + stale managed v1.x skills in Gemini
+          #    PLUS simulated v1.5.14 install + persistent user data sentinels (.watch-skill)
+          $appDir = "$env:LOCALAPPDATA\Programs\watch-skill"
+          New-Item -ItemType Directory -Force -Path "$appDir\_internal" | Out-Null
+          "legacy v1.5.14 dll" | Set-Content "$appDir\_internal\legacy_v1514.dll" -NoNewline
+          $legacyRegPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{B1884C62-97DE-4B22-8302-3D79DC7BD6F2}_is1'
+          New-Item -Path $legacyRegPath -Force | Out-Null
+          Set-ItemProperty -Path $legacyRegPath -Name "DisplayName" -Value "Watch Skill"
+          Set-ItemProperty -Path $legacyRegPath -Name "DisplayVersion" -Value "1.5.14"
+          Set-ItemProperty -Path $legacyRegPath -Name "InstallLocation" -Value $appDir
+
+          $userDataDir = "$env:USERPROFILE\.watch-skill"
+          New-Item -ItemType Directory -Force -Path "$userDataDir\frames\sentinel_vid" | Out-Null
+          "WATCHSKILL_TEST_SENTINEL=keep_on_upgrade`n" | Set-Content "$userDataDir\.env" -NoNewline
+          "sqlite-sentinel-db" | Set-Content "$userDataDir\index.db" -NoNewline
+          "frame-sentinel-jpg" | Set-Content "$userDataDir\frames\sentinel_vid\f0.jpg" -NoNewline
+
           $claudeSkillDir = "$env:USERPROFILE\.claude\skills\watch-video-cli"
           New-Item -ItemType Directory -Force -Path $claudeSkillDir | Out-Null
           "user sentinel unmanaged skill content" | Set-Content (Join-Path $claudeSkillDir "SKILL.md") -NoNewline
@@ -120,10 +193,15 @@ jobs:
           # 1. Test Silent Installation
           Start-Process -FilePath "./dist/watch-skill-installer.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES" -Wait
 
-          # 2. Verify installed onedir layout and binary
-          $appDir = "$env:LOCALAPPDATA\Programs\watch-skill"
+          # 2. Verify installed onedir layout, upgrade cleanup, preserved user data, and binary
           $appExe = "$appDir\watch-skill.exe"
           $appInternal = "$appDir\_internal"
+          if (Test-Path "$appInternal\legacy_v1514.dll") { throw "Stale v1.5.14 _internal file was not removed on upgrade" }
+          $upgradedVer = (Get-ItemProperty -Path $legacyRegPath -Name "DisplayVersion").DisplayVersion
+          if (-not $upgradedVer.StartsWith("2.")) { throw "Expected upgraded DisplayVersion 2.x in Uninstall registry, got '$upgradedVer'" }
+          if ((Get-Content "$userDataDir\.env" -Raw) -ne "WATCHSKILL_TEST_SENTINEL=keep_on_upgrade`n") { throw "User .env was altered during v1.5.14 -> 2.0 upgrade" }
+          if ((Get-Content "$userDataDir\index.db" -Raw) -ne "sqlite-sentinel-db") { throw "User index.db was altered during v1.5.14 -> 2.0 upgrade" }
+          if ((Get-Content "$userDataDir\frames\sentinel_vid\f0.jpg" -Raw) -ne "frame-sentinel-jpg") { throw "User frames were altered during v1.5.14 -> 2.0 upgrade" }
           if (-not (Test-Path $appExe)) { throw "Installed binary not found at $appExe" }
           if (-not (Test-Path $appInternal)) { throw "Installed _internal directory not found at $appInternal" }
           $instVer = (& $appExe --version).Trim()
@@ -165,13 +243,17 @@ jobs:
           if (Test-Path "$env:USERPROFILE\.gemini\config\skills\watch-video-cli") { throw "Gemini watch-video-cli skill directory still exists after uninstall" }
           if (Test-Path "$env:USERPROFILE\.claude\skills\watch") { throw "Claude watch skill directory still exists after uninstall" }
 
-          # Verify unmanaged Claude skill was PRESERVED after uninstall
+          # Verify persistent user data & unmanaged Claude skill were PRESERVED after uninstall
+          if ((Get-Content "$userDataDir\.env" -Raw) -ne "WATCHSKILL_TEST_SENTINEL=keep_on_upgrade`n") { throw "User .env was altered/deleted on uninstall" }
+          if ((Get-Content "$userDataDir\index.db" -Raw) -ne "sqlite-sentinel-db") { throw "User index.db was altered/deleted on uninstall" }
+          if ((Get-Content "$userDataDir\frames\sentinel_vid\f0.jpg" -Raw) -ne "frame-sentinel-jpg") { throw "User frames were altered/deleted on uninstall" }
           if (-not (Test-Path (Join-Path $claudeSkillDir "SKILL.md"))) { throw "Unmanaged Claude skill was incorrectly deleted on uninstall" }
           $claudeContentAfter = Get-Content (Join-Path $claudeSkillDir "SKILL.md") -Raw
           if ($claudeContentAfter -ne "user sentinel unmanaged skill content") { throw "Unmanaged Claude skill content altered on uninstall" }
 
-          # Cleanup sentinel
+          # Cleanup CI sentinels
           Remove-Item -Recurse -Force $claudeSkillDir
+          Remove-Item -Recurse -Force $userDataDir
 
           # 4. Idempotent test: run standalone uninstaller again
           Start-Process -FilePath "./dist/watch-skill-uninstaller.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES" -Wait
