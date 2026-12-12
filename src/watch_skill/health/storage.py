@@ -8,6 +8,7 @@ import os
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -144,25 +145,78 @@ def validate_managed_path(root: Path, target: Path | None = None) -> tuple[bool,
     return True, ""
 
 
+def _sqlite_triplet_signature(db_path: Path) -> tuple[tuple[str, bool, int, int], ...]:
+    sig: list[tuple[str, bool, int, int]] = []
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{db_path}{suffix}")
+        try:
+            st = os.lstat(p)
+            sig.append((suffix, True, int(st.st_size), int(st.st_mtime_ns)))
+        except OSError:
+            sig.append((suffix, False, 0, 0))
+    return tuple(sig)
+
+
 @contextmanager
 def readonly_sqlite_snapshot(db_path: Path) -> Iterator[sqlite3.Connection | None]:
-    """Open an isolated read-only snapshot copy outside ``<data_dir>`` so dry-run never touches DB/WAL/SHM."""
+    """Open an isolated coherent read-only snapshot copy outside ``<data_dir>``.
+
+    Uses lock-free double-checked file metadata signatures plus SQLite quick_check
+    across retries so dry-run never mutates DB/WAL/SHM or ``.storage.lock`` and
+    fails closed instead of serving a torn snapshot under concurrent writers.
+    """
     if not db_path.is_file() or is_symlink_or_junction(db_path):
         yield None
         return
-    with tempfile.TemporaryDirectory(prefix="ws-ro-snap-") as tmp_dir:
-        snap_dir = Path(tmp_dir)
-        for suffix in ("", "-wal", "-shm"):
-            src = Path(f"{db_path}{suffix}")
-            if src.is_file() and not is_symlink_or_junction(src):
-                shutil.copy2(src, snap_dir / src.name)
-        snap_db = snap_dir / db_path.name
-        conn = sqlite3.connect(f"file:{snap_db.as_posix()}?mode=ro", uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
+
+    snap_dir_obj: tempfile.TemporaryDirectory[str] | None = None
+    conn: sqlite3.Connection | None = None
+    last_err: Exception | None = None
+    for attempt in range(5):
+        tmp_obj = tempfile.TemporaryDirectory(prefix="ws-ro-snap-")
+        snap_dir = Path(tmp_obj.name)
+        candidate_conn: sqlite3.Connection | None = None
         try:
-            yield conn
-        finally:
+            sig_before = _sqlite_triplet_signature(db_path)
+            for suffix in ("", "-wal", "-shm"):
+                src = Path(f"{db_path}{suffix}")
+                if src.is_file() and not is_symlink_or_junction(src):
+                    shutil.copy2(src, snap_dir / src.name)
+            sig_after = _sqlite_triplet_signature(db_path)
+            if sig_before != sig_after:
+                raise OSError("concurrent write detected during sqlite snapshot copy")
+            snap_db = snap_dir / db_path.name
+            candidate_conn = sqlite3.connect(
+                f"file:{snap_db.as_posix()}?mode=ro", uri=True, timeout=5.0
+            )
+            candidate_conn.row_factory = sqlite3.Row
+            chk = candidate_conn.execute("PRAGMA quick_check(1)").fetchone()
+            if not chk or str(chk[0]).lower() != "ok":
+                raise sqlite3.DatabaseError(f"sqlite snapshot quick_check failed: {chk}")
+            snap_dir_obj = tmp_obj
+            conn = candidate_conn
+            break
+        except (OSError, sqlite3.Error) as exc:
+            last_err = exc
+            if candidate_conn is not None:
+                try:
+                    candidate_conn.close()
+                except sqlite3.Error:
+                    pass
+            tmp_obj.cleanup()
+            if attempt < 4:
+                time.sleep(0.015)
+
+    if conn is None or snap_dir_obj is None:
+        raise OSError(f"failed to capture coherent sqlite snapshot: {last_err}")
+
+    try:
+        yield conn
+    finally:
+        try:
             conn.close()
+        finally:
+            snap_dir_obj.cleanup()
 
 
 def safe_dir_bytes_checked(path: Path) -> tuple[int, bool, list[str]]:
@@ -629,6 +683,23 @@ def active_job_guards() -> tuple[set[str], set[str], bool]:
         return protected_refs, protected_keys, False
 
 
+def _effective_lease_reserved(lease: dict[str, Any]) -> int:
+    """Unwritten future bytes claimed by a lease without double-counting tracked disk bytes."""
+    reserved = max(0, int(lease.get("reserved_bytes") or 0))
+    tracked_raw = lease.get("tracked_paths") or []
+    ceiling = lease.get("tracked_ceiling")
+    if tracked_raw and ceiling is not None:
+        try:
+            paths = tuple(Path(p) for p in tracked_raw if isinstance(p, str) and p.strip())
+            if paths:
+                on_disk, inc, _ = _tracked_disk_bytes(paths)
+                if not inc:
+                    return max(0, min(reserved, int(ceiling) - on_disk))
+        except (OSError, TypeError, ValueError):
+            pass
+    return reserved
+
+
 def collect_storage_inventory(*, include_reservations: bool = True) -> StorageInventory:
     """Measure every directory and database inside ``<data_dir>`` cleanly."""
     settings = get_settings()
@@ -694,6 +765,7 @@ def collect_storage_inventory(*, include_reservations: bool = True) -> StorageIn
                         "health.jsonl",
                         ".storage.lock",
                         _LEASES_DIR,
+                        ".swap_journals",
                         "update-check.json",
                         "update-check.lock",
                     }:
@@ -714,10 +786,7 @@ def collect_storage_inventory(*, include_reservations: bool = True) -> StorageIn
         if not leases_ok:
             incomplete = True
             errors.extend(lease_errs)
-        active_reserved = sum(
-            max(0, int(lease.get("reserved_bytes") or 0))
-            for lease in leases
-        )
+        active_reserved = sum(_effective_lease_reserved(lease) for lease in leases)
 
     probe = root if root.exists() else root.parent
     while not probe.exists() and probe != probe.parent:
@@ -800,6 +869,7 @@ class StorageReservation:
         ttl_seconds: float,
         tracked_paths: tuple[Path, ...] = (),
         planned_total_bytes: int | None = None,
+        tracked_ceiling: int | None = None,
         enable_heartbeat: bool = True,
     ) -> None:
         self._lease_path = lease_path
@@ -810,6 +880,9 @@ class StorageReservation:
         self._ttl_seconds = ttl_seconds
         self._tracked_paths = tuple(tracked_paths)
         self._planned_total_bytes = planned_total_bytes if planned_total_bytes is not None else reserved_bytes
+        self.tracked_ceiling = (
+            int(tracked_ceiling) if tracked_ceiling is not None else int(reserved_bytes)
+        )
         self._released = False
         self._hb_stop = threading.Event()
         self._hb_thread: threading.Thread | None = None
@@ -869,6 +942,92 @@ class StorageReservation:
             existing["expires_at"] = now + self._ttl_seconds
             _write_lease_atomic(self._lease_path, existing)
 
+    def reserve_ahead(self, next_bytes: int, *, slab_bytes: int = 65536) -> int:
+        """Reserve at least ``next_bytes`` (up to ``slab_bytes``) ahead of current tracked bytes.
+
+        Returns the updated ``tracked_ceiling`` (bytes allowed on ``tracked_paths``
+        before the caller must reserve another slab).
+        """
+        if self._released:
+            raise WatchSkillError(
+                f"cannot reserve ahead on released storage lease ({self.lease_id})",
+                code="storage.lease_released",
+                fix="acquire a fresh storage reservation before writing more data",
+            )
+        settings = get_settings()
+        need_min = max(0, int(next_bytes))
+        desired = max(need_min, int(slab_bytes))
+        with storage_lock():
+            inv = collect_storage_inventory(include_reservations=False)
+            leases, leases_ok, lease_errs = _read_active_leases_checked(
+                Path(inv.data_dir), reap_stale=True
+            )
+            if inv.incomplete or not leases_ok:
+                errs = [*inv.inventory_errors, *lease_errs][:3]
+                raise WatchSkillError(
+                    f"storage inventory incomplete for {self.purpose}: {'; '.join(errs)}",
+                    code="storage.quota_exceeded",
+                    fix="check permissions/leases inside WATCHSKILL_DATA_DIR before continuing writes",
+                    details={"purpose": self.purpose, "inventory": inv.to_dict()},
+                )
+            existing: dict[str, Any] = {}
+            if self._lease_path.is_file():
+                try:
+                    existing = json.loads(self._lease_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise WatchSkillError(
+                        f"failed to read storage lease ({self.lease_id}): {exc}",
+                        code="storage.quota_exceeded",
+                        fix="retry operation with a fresh reservation",
+                    ) from exc
+
+            other_reserved = sum(
+                _effective_lease_reserved(lease)
+                for lease in leases
+                if lease.get("lease_id") != self.lease_id
+            )
+            tracked_on_disk, t_inc, t_errs = _tracked_disk_bytes(self._tracked_paths)
+            if t_inc:
+                raise WatchSkillError(
+                    f"tracked write path unreadable for {self.purpose}: {'; '.join(t_errs[:3])}",
+                    code="storage.quota_exceeded",
+                    fix="check permissions inside WATCHSKILL_DATA_DIR",
+                )
+
+            caps: list[int] = []
+            if settings.data_max_bytes > 0:
+                caps.append(int(settings.data_max_bytes) - (inv.total_bytes + other_reserved))
+            if settings.min_free_bytes > 0:
+                caps.append(int(inv.volume_free_bytes) - int(settings.min_free_bytes) - other_reserved)
+            if caps:
+                avail = min(caps)
+                if need_min > avail:
+                    _enforce_headroom(inv, need_min, other_reserved, self.purpose)
+                new_reserved = min(desired, max(need_min, avail))
+            else:
+                new_reserved = desired
+
+            _enforce_headroom(inv, new_reserved, other_reserved, self.purpose)
+            inv.active_reserved_bytes = other_reserved + new_reserved
+            new_ceiling = tracked_on_disk + new_reserved
+            now = time.time()
+            existing.update({
+                "lease_id": self.lease_id,
+                "pid": os.getpid(),
+                "purpose": self.purpose,
+                "reserved_bytes": new_reserved,
+                "tracked_paths": [str(p) for p in self._tracked_paths],
+                "tracked_ceiling": new_ceiling,
+                "heartbeat": True,
+                "heartbeat_at": now,
+                "expires_at": now + self._ttl_seconds,
+            })
+            _write_lease_atomic(self._lease_path, existing)
+            self.reserved_bytes = new_reserved
+            self.tracked_ceiling = new_ceiling
+            self.inventory = inv
+            return new_ceiling
+
     def check_additional_write(self, next_chunk_bytes: int) -> StorageInventory:
         """Verify writing ``next_chunk_bytes`` on top of current committed bytes fits quota."""
         return self.renew(
@@ -917,52 +1076,46 @@ class StorageReservation:
                     ) from exc
 
             other_reserved = sum(
-                max(0, int(lease.get("reserved_bytes") or 0))
+                _effective_lease_reserved(lease)
                 for lease in leases
                 if lease.get("lease_id") != self.lease_id
             )
+            tracked_on_disk, t_inc, t_errs = _tracked_disk_bytes(self._tracked_paths)
+            if t_inc and (planned_total_bytes is not None or (estimated_bytes is not None and tracked_override)):
+                raise WatchSkillError(
+                    f"tracked write path unreadable for {self.purpose}: {'; '.join(t_errs[:3])}",
+                    code="storage.quota_exceeded",
+                    fix="check permissions inside WATCHSKILL_DATA_DIR",
+                )
 
             if planned_total_bytes is not None:
                 planned = max(0, int(planned_total_bytes))
                 self._planned_total_bytes = planned
-                tracked_on_disk, t_inc, t_errs = _tracked_disk_bytes(self._tracked_paths)
-                if t_inc:
-                    raise WatchSkillError(
-                        f"tracked write path unreadable for {self.purpose}: {'; '.join(t_errs[:3])}",
-                        code="storage.quota_exceeded",
-                        fix="check permissions inside WATCHSKILL_DATA_DIR",
-                    )
                 new_bytes = max(0, planned - tracked_on_disk)
             elif estimated_bytes is not None:
                 req = max(0, int(estimated_bytes))
-                if tracked_override and self._tracked_paths:
-                    tracked_on_disk, t_inc, t_errs = _tracked_disk_bytes(self._tracked_paths)
-                    if t_inc:
-                        raise WatchSkillError(
-                            f"tracked write path unreadable for {self.purpose}: {'; '.join(t_errs[:3])}",
-                            code="storage.quota_exceeded",
-                            fix="check permissions inside WATCHSKILL_DATA_DIR",
-                        )
-                    new_bytes = max(0, req - tracked_on_disk)
-                else:
-                    new_bytes = req
+                new_bytes = max(0, req - tracked_on_disk) if (tracked_override and self._tracked_paths) else req
             else:
                 new_bytes = self.reserved_bytes
 
             inv.active_reserved_bytes = other_reserved + new_bytes
             _enforce_headroom(inv, new_bytes, other_reserved, self.purpose)
+            new_ceiling = tracked_on_disk + new_bytes
             now = time.time()
             existing.update({
                 "lease_id": self.lease_id,
                 "pid": os.getpid(),
                 "purpose": self.purpose,
                 "reserved_bytes": new_bytes,
+                "tracked_paths": [str(p) for p in self._tracked_paths],
+                "tracked_ceiling": new_ceiling,
                 "heartbeat": True,
                 "heartbeat_at": now,
                 "expires_at": now + ttl,
             })
             _write_lease_atomic(self._lease_path, existing)
             self.reserved_bytes = new_bytes
+            self.tracked_ceiling = new_ceiling
             self._ttl_seconds = ttl
             self.inventory = inv
             return inv
@@ -1027,6 +1180,7 @@ def reserve_storage(
     auto_cleanup: bool = True,
     protected_refs: tuple[str, ...] | list[str] = (),
     tracked_paths: tuple[Path, ...] | list[Path] = (),
+    minimum_bytes: int | None = None,
     ttl_seconds: float = _DEFAULT_LEASE_TTL,
     enable_heartbeat: bool = True,
 ) -> StorageReservation:
@@ -1035,8 +1189,11 @@ def reserve_storage(
     When pressure is detected and ``auto_cleanup`` is True, expired ``tmp`` and
     LRU ``cache`` entries (respecting active jobs and active leases) are evicted
     first. Indexed videos are NEVER evicted unless ``settings.auto_evict_indexed``
-    is True. Callers should enter the returned :class:`StorageReservation` as a
-    context manager (or call ``.release()``) when the operation completes.
+    is True. If ``minimum_bytes`` is specified, the initial reservation claims up
+    to ``estimated_bytes`` clamped cleanly inside locked available headroom (down
+    to ``minimum_bytes``) without racing other writers. Callers should enter the
+    returned :class:`StorageReservation` as a context manager (or call ``.release()``)
+    when the operation completes.
     """
     settings = get_settings()
     ok_root, reason_root = validate_managed_path(settings.data_dir)
@@ -1047,16 +1204,33 @@ def reserve_storage(
             fix="configure WATCHSKILL_DATA_DIR to a non-symlink/non-junction directory",
         )
     need = max(0, int(estimated_bytes))
+    min_need = None if minimum_bytes is None else max(0, int(minimum_bytes))
     ttl = max(0.1, float(ttl_seconds))
     tracked = tuple(tracked_paths)
+
+    def _effective_need(cur_inv: StorageInventory, cur_other: int) -> int:
+        if min_need is None:
+            return need
+        caps: list[int] = []
+        if settings.data_max_bytes > 0:
+            caps.append(int(settings.data_max_bytes) - (cur_inv.total_bytes + cur_other))
+        if settings.min_free_bytes > 0:
+            caps.append(int(cur_inv.volume_free_bytes) - int(settings.min_free_bytes) - cur_other)
+        if not caps:
+            return max(min_need, need)
+        avail = min(caps)
+        if avail < min_need:
+            return max(min_need, 1)
+        return min(need, max(min_need, avail))
 
     with storage_lock():
         _read_active_leases_checked(settings.data_dir, reap_stale=True)
         inv = collect_storage_inventory(include_reservations=True)
         other_reserved = inv.active_reserved_bytes
+        eff_need = _effective_need(inv, other_reserved)
 
-        quota_bad = settings.data_max_bytes > 0 and (inv.total_bytes + other_reserved + need) > settings.data_max_bytes
-        free_bad = settings.min_free_bytes > 0 and inv.volume_free_bytes < (settings.min_free_bytes + other_reserved + need)
+        quota_bad = settings.data_max_bytes > 0 and (inv.total_bytes + other_reserved + eff_need) > settings.data_max_bytes
+        free_bad = settings.min_free_bytes > 0 and inv.volume_free_bytes < (settings.min_free_bytes + other_reserved + eff_need)
 
         if auto_cleanup and (quota_bad or free_bad):
             from watch_skill.health.clean import clean_all, evict_indexed_videos  # noqa: PLC0415
@@ -1064,19 +1238,21 @@ def reserve_storage(
             clean_all(dry_run=False)
             inv = collect_storage_inventory(include_reservations=True)
             other_reserved = inv.active_reserved_bytes
+            eff_need = _effective_need(inv, other_reserved)
             if settings.auto_evict_indexed and (
-                (settings.data_max_bytes > 0 and (inv.total_bytes + other_reserved + need) > settings.data_max_bytes)
-                or (settings.min_free_bytes > 0 and inv.volume_free_bytes < (settings.min_free_bytes + other_reserved + need))
+                (settings.data_max_bytes > 0 and (inv.total_bytes + other_reserved + eff_need) > settings.data_max_bytes)
+                or (settings.min_free_bytes > 0 and inv.volume_free_bytes < (settings.min_free_bytes + other_reserved + eff_need))
             ):
                 deficit = max(
                     0,
-                    (inv.total_bytes + other_reserved + need) - settings.data_max_bytes
-                    if settings.data_max_bytes > 0 else need,
+                    (inv.total_bytes + other_reserved + eff_need) - settings.data_max_bytes
+                    if settings.data_max_bytes > 0 else eff_need,
                 )
                 if deficit > 0:
                     evict_indexed_videos(target_bytes=deficit, dry_run=False, yes=True)
                 inv = collect_storage_inventory(include_reservations=True)
                 other_reserved = inv.active_reserved_bytes
+                eff_need = _effective_need(inv, other_reserved)
 
         if inv.incomplete:
             raise WatchSkillError(
@@ -1086,7 +1262,16 @@ def reserve_storage(
                 details={"purpose": purpose, "inventory": inv.to_dict()},
             )
 
-        _enforce_headroom(inv, need, other_reserved, purpose)
+        _enforce_headroom(inv, eff_need, other_reserved, purpose)
+
+        tracked_on_disk, t_inc, t_errs = _tracked_disk_bytes(tracked)
+        if t_inc:
+            raise WatchSkillError(
+                f"tracked write path unreadable for {purpose}: {'; '.join(t_errs[:3])}",
+                code="storage.quota_exceeded",
+                fix="check directory permissions inside WATCHSKILL_DATA_DIR",
+            )
+        tracked_ceiling = tracked_on_disk + eff_need
 
         lease_id = f"lease_{uuid.uuid4().hex[:12]}"
         lease_path = _leases_dir(settings.data_dir) / f"{lease_id}.json"
@@ -1097,7 +1282,9 @@ def reserve_storage(
                 "lease_id": lease_id,
                 "pid": os.getpid(),
                 "purpose": purpose,
-                "reserved_bytes": need,
+                "reserved_bytes": eff_need,
+                "tracked_paths": [str(p) for p in tracked],
+                "tracked_ceiling": tracked_ceiling,
                 "protected_refs": [r for r in protected_refs if isinstance(r, str) and r.strip()],
                 "heartbeat": bool(enable_heartbeat),
                 "heartbeat_at": now,
@@ -1105,18 +1292,133 @@ def reserve_storage(
                 "expires_at": now + ttl,
             },
         )
-        inv.active_reserved_bytes = other_reserved + need
+        inv.active_reserved_bytes = other_reserved + eff_need
         return StorageReservation(
             lease_path=lease_path,
             lease_id=lease_id,
             purpose=purpose,
-            reserved_bytes=need,
+            reserved_bytes=eff_need,
             inventory=inv,
             ttl_seconds=ttl,
             tracked_paths=tracked,
-            planned_total_bytes=need,
+            planned_total_bytes=eff_need,
+            tracked_ceiling=tracked_ceiling,
             enable_heartbeat=enable_heartbeat,
         )
+
+
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+        else:
+            import signal  # noqa: PLC0415
+
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def run_subprocess_with_storage_budget(
+    cmd: list[str],
+    *,
+    tracked_dir: Path | None,
+    timeout: float,
+    max_bytes: int | None,
+    lease: StorageReservation | None,
+) -> subprocess.CompletedProcess[str]:
+    """Run an external download process while monitoring output directory growth against quota."""
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    deadline = time.monotonic() + max(1.0, float(timeout))
+
+    def _cleanup_tracked() -> None:
+        if tracked_dir is not None and tracked_dir.is_dir():
+            for child in list(tracked_dir.iterdir()):
+                if child.name == "entry.json":
+                    continue
+                if child.is_dir():
+                    atomic_delete_dir(child, managed_root=tracked_dir)
+                else:
+                    child.unlink(missing_ok=True)
+
+    try:
+        while proc.poll() is None:
+            if time.monotonic() >= deadline:
+                _kill_process_tree(proc)
+                out, err = proc.communicate(timeout=5)
+                raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
+
+            if tracked_dir is not None and tracked_dir.exists():
+                cur_bytes = safe_dir_bytes(tracked_dir)
+                if max_bytes is not None and cur_bytes > max_bytes:
+                    _kill_process_tree(proc)
+                    _cleanup_tracked()
+                    raise WatchSkillError(
+                        f"subprocess write ({cur_bytes} B) exceeded remaining storage quota ({max_bytes} B)",
+                        code="storage.quota_exceeded",
+                        fix="run `watch-skill clean --all` or raise WATCHSKILL_DATA_MAX_BYTES",
+                        details={"tracked_dir": str(tracked_dir), "bytes": cur_bytes, "max_bytes": max_bytes},
+                    )
+                if lease is not None and cur_bytes > lease.tracked_ceiling:
+                    try:
+                        lease.reserve_ahead(max(1, cur_bytes - lease.tracked_ceiling))
+                    except WatchSkillError:
+                        _kill_process_tree(proc)
+                        _cleanup_tracked()
+                        raise
+            time.sleep(0.05)
+
+        stdout, stderr = proc.communicate(timeout=5)
+        if tracked_dir is not None and tracked_dir.exists():
+            cur_bytes = safe_dir_bytes(tracked_dir)
+            if max_bytes is not None and cur_bytes > max_bytes:
+                _cleanup_tracked()
+                raise WatchSkillError(
+                    f"subprocess write ({cur_bytes} B) exceeded remaining storage quota ({max_bytes} B)",
+                    code="storage.quota_exceeded",
+                    fix="run `watch-skill clean --all` or raise WATCHSKILL_DATA_MAX_BYTES",
+                    details={"tracked_dir": str(tracked_dir), "bytes": cur_bytes, "max_bytes": max_bytes},
+                )
+            if lease is not None:
+                try:
+                    lease.renew(planned_total_bytes=cur_bytes)
+                except WatchSkillError:
+                    _cleanup_tracked()
+                    raise
+        return subprocess.CompletedProcess(cmd, int(proc.returncode or 0), stdout, stderr)
+    except BaseException:
+        if proc.poll() is None:
+            _kill_process_tree(proc)
+        raise
 
 
 @contextmanager
@@ -1126,41 +1428,41 @@ def artifact_read_lease(
     purpose: str = "read",
     ttl_seconds: float = _DEFAULT_LEASE_TTL,
 ) -> Iterator[None]:
-    """Hold a lightweight active-PID protection lease while reading artifacts."""
+    """Hold a fail-closed active-PID protection lease while reading artifacts."""
     refs = [r for r in protected_refs if isinstance(r, str) and r.strip()]
+    if not refs:
+        yield
+        return
     settings = get_settings()
-    if not refs or not settings.data_dir.is_dir():
-        yield
-        return
-    ok_root, _ = validate_managed_path(settings.data_dir)
+    ok_root, reason_root = validate_managed_path(settings.data_dir)
     if not ok_root:
-        yield
-        return
+        raise WatchSkillError(
+            reason_root,
+            code="storage.quota_exceeded",
+            fix="configure WATCHSKILL_DATA_DIR to a non-symlink/non-junction directory",
+        )
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
 
     lease_id = f"read_{uuid.uuid4().hex[:12]}"
     lease_path = _leases_dir(settings.data_dir) / f"{lease_id}.json"
     stop_ev = threading.Event()
     ttl = max(1.0, float(ttl_seconds))
     now = time.time()
-    try:
-        with storage_lock(timeout=10.0):
-            _write_lease_atomic(
-                lease_path,
-                {
-                    "lease_id": lease_id,
-                    "pid": os.getpid(),
-                    "purpose": purpose,
-                    "reserved_bytes": 0,
-                    "protected_refs": refs,
-                    "heartbeat": True,
-                    "heartbeat_at": now,
-                    "created_at": now,
-                    "expires_at": now + ttl,
-                },
-            )
-    except WatchSkillError:
-        yield
-        return
+    with storage_lock(timeout=10.0):
+        _write_lease_atomic(
+            lease_path,
+            {
+                "lease_id": lease_id,
+                "pid": os.getpid(),
+                "purpose": purpose,
+                "reserved_bytes": 0,
+                "protected_refs": refs,
+                "heartbeat": True,
+                "heartbeat_at": now,
+                "created_at": now,
+                "expires_at": now + ttl,
+            },
+        )
 
     def _keepalive() -> None:
         interval = max(0.1, min(30.0, ttl / 3.0))

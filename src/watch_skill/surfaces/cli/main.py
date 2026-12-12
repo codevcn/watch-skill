@@ -246,15 +246,18 @@ def watch(
         print(f"> **Indexed:** video_id `{video_id}` — follow up with `watch-skill ask {video_id} ...`\n")
 
     if json_output:
+        from watch_skill.health.storage import artifact_read_lease
         from watch_skill.surfaces.cli.envelope import (
             OutputEnvelope,
             clean_frame_paths,
             emit_json,
         )
 
-        frame_paths = clean_frame_paths(
-            [f.path for f in (result.perception.frames if result.perception else [])]
-        )
+        read_refs = [video_id] if video_id else [source]
+        with artifact_read_lease(read_refs, purpose="cli_watch_frames"):
+            frame_paths = clean_frame_paths(
+                [f.path for f in (result.perception.frames if result.perception else [])]
+            )
         evidence = []
         if result.transcript and result.transcript.segments:
             for seg in result.transcript.segments[:20]:
@@ -387,13 +390,15 @@ def ask(
         raise typer.Exit(code=1) from None
 
     if json_output:
+        from watch_skill.health.storage import artifact_read_lease
         from watch_skill.surfaces.cli.envelope import (
             OutputEnvelope,
             clean_frame_paths,
             emit_json,
         )
 
-        frame_paths = clean_frame_paths(answer.frames[:valid_cap])
+        with artifact_read_lease([video], purpose="cli_ask_frames"):
+            frame_paths = clean_frame_paths(answer.frames[:valid_cap])
         evidence = []
         if hasattr(answer, "evidence") and answer.evidence:
             for ev in answer.evidence:
@@ -478,7 +483,10 @@ def moment_cmd(
         print(json.dumps(exc.to_dict(), indent=2))
         raise typer.Exit(code=1) from None
 
-    frame_paths = clean_frame_paths([f["frame_path"] for f in ctx.frames if "frame_path" in f])
+    from watch_skill.health.storage import artifact_read_lease
+
+    with artifact_read_lease([ctx.video_id], purpose="cli_moment_frames"):
+        frame_paths = clean_frame_paths([f["frame_path"] for f in ctx.frames if "frame_path" in f])
 
     if json_output:
         evidence = []

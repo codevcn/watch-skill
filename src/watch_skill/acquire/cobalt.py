@@ -75,7 +75,7 @@ def download(
     lease: Any = None,
 ) -> Path:
     """Resolve via cobalt and stream the media to ``dest`` within storage quota."""
-    from watch_skill.health.storage import current_download_budget  # noqa: PLC0415
+    from watch_skill.health.storage import current_download_budget, safe_dir_bytes  # noqa: PLC0415
 
     ctx_max, ctx_lease = current_download_budget()
     eff_max = max_bytes if max_bytes is not None else ctx_max
@@ -85,7 +85,8 @@ def download(
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     written = 0
-    last_lease_check = 0
+    base_dir_bytes = safe_dir_bytes(dest.parent)
+    cur_ceiling = int(lease.tracked_ceiling) if lease is not None else None
     try:
         with httpx.stream("GET", media_url, follow_redirects=True, timeout=timeout) as resp:
             resp.raise_for_status()
@@ -100,7 +101,7 @@ def download(
                         details={"url": url, "content_length": cl, "max_bytes": max_bytes},
                     )
                 if lease is not None:
-                    lease.renew(planned_total_bytes=cl)
+                    cur_ceiling = lease.reserve_ahead(cl, slab_bytes=cl)
 
             with tmp.open("wb") as fh:
                 for chunk in resp.iter_bytes(65536):
@@ -114,14 +115,13 @@ def download(
                             fix="run `watch-skill clean --all` or raise WATCHSKILL_DATA_MAX_BYTES",
                             details={"url": url, "written": next_total, "max_bytes": max_bytes},
                         )
-                    if lease is not None and (written - last_lease_check >= 65536 or written == 0):
+                    if lease is not None and cur_ceiling is not None and (base_dir_bytes + next_total) > cur_ceiling:
                         fh.flush()
-                        lease.check_additional_write(len(chunk))
-                        last_lease_check = written
+                        cur_ceiling = lease.reserve_ahead(len(chunk))
                     fh.write(chunk)
                     written = next_total
         if lease is not None:
-            lease.renew(planned_total_bytes=written)
+            lease.renew(planned_total_bytes=base_dir_bytes + written)
         tmp.replace(dest)
     except WatchSkillError:
         tmp.unlink(missing_ok=True)

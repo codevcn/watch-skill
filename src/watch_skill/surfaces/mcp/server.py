@@ -5,6 +5,7 @@ images per response — retrieval is designed to make more unnecessary.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -50,18 +51,41 @@ def _error_payload(exc: WatchSkillError) -> str:
     return json.dumps(exc.to_dict(), ensure_ascii=False, indent=2)
 
 
+class _BufferedImage(Image):
+    """FastMCP Image with bytes read under ``artifact_read_lease`` while keeping ``.path``."""
+
+    def __init__(self, p: Path, raw_bytes: bytes, fmt: str) -> None:
+        super().__init__(data=raw_bytes, format=fmt)
+        self.path = self._get_expanded_path(p)
+
+    def _get_data(self) -> str:
+        if self.data is not None:
+            return base64.b64encode(self.data).decode()
+        return super()._get_data()
+
+
 def _frame_images(frame_paths: list[str], cap: int | None = None) -> list[Image]:
+    from watch_skill.health.storage import artifact_read_lease
+
     limit = cap if cap is not None else get_settings().response_frame_cap
     if limit <= 0:
         return []
-    paths = [Path(p) for p in frame_paths if Path(p).is_file()]
-    if len(paths) > limit:  # even-sample, first + last kept
-        if limit == 1:
-            paths = [paths[0]]
-        else:
-            idx = [round(i * (len(paths) - 1) / (limit - 1)) for i in range(limit)]
-            paths = [paths[i] for i in dict.fromkeys(idx)]
-    return [Image(path=p) for p in paths]
+    candidate_paths = [Path(p) for p in frame_paths]
+    refs = list(dict.fromkeys([p.parent.name for p in candidate_paths if p.parent.name]))
+    with artifact_read_lease(refs, purpose="mcp_frame_read"):
+        paths = [p for p in candidate_paths if p.is_file()]
+        if len(paths) > limit:  # even-sample, first + last kept
+            if limit == 1:
+                paths = [paths[0]]
+            else:
+                idx = [round(i * (len(paths) - 1) / (limit - 1)) for i in range(limit)]
+                paths = [paths[i] for i in dict.fromkeys(idx)]
+        buffered: list[Image] = []
+        for p in paths:
+            ext = p.suffix.lstrip(".").lower() or "jpeg"
+            fmt = "jpeg" if ext == "jpg" else ext
+            buffered.append(_BufferedImage(p, p.read_bytes(), fmt))
+        return buffered
 
 
 def _run_watch(
@@ -109,15 +133,24 @@ def _maybe_ui(video_id: str) -> list[Any]:
 
 
 def _watch_response(video_id: str, result: Any, question: str | None) -> list[Any]:
+    from watch_skill.health.storage import artifact_read_lease
     from watch_skill.report import render_report
 
     header = f"video_id: {video_id}\n"
     if question:
         header += f"question (answer it from the frames + transcript below): {question}\n"
     frames = [str(f.path) for f in (result.perception.frames if result.perception else [])]
+    read_refs = [video_id]
+    if getattr(result, "work_dir", None):
+        read_refs.append(Path(result.work_dir).name)
     # Text first, always: it is the answer. The UI block is an enhancement a
     # client may ignore, never the thing the answer lives in.
-    return [header + render_report(result), *_frame_images(frames), *_maybe_ui(video_id)]
+    with artifact_read_lease(read_refs, purpose="mcp_watch_response"):
+        return [
+            header + render_report(result),
+            *_frame_images(frames),
+            *_maybe_ui(video_id),
+        ]
 
 
 @mcp.tool(output_schema=None)
@@ -304,8 +337,11 @@ def ask_video(
         f"~{answer.tokens_saved_estimate} tokens saved vs raw-frame injection",
     ]
     if answer.frames:
+        from watch_skill.health.storage import artifact_read_lease
+
         lines.insert(-1, "Evidence frames attached (look for yourself).")
-        return ["\n".join(lines), *_frame_images(answer.frames, cap=valid_cap)]
+        with artifact_read_lease([video], purpose="mcp_ask_frames"):
+            return ["\n".join(lines), *_frame_images(answer.frames, cap=valid_cap)]
     return ["\n".join(lines)]
 
 
@@ -388,9 +424,15 @@ def get_moment(
     if ctx.ocr:
         lines.append("On-screen text (OCR):")
         lines += [f"- [{format_time(o['timestamp'])}] {o['text']}" for o in ctx.ocr]
+    from watch_skill.health.storage import artifact_read_lease
+
     lines.append("Frames:")
     lines += [f"- t={format_time(f['timestamp'])}: `{f['frame_path']}`" for f in ctx.frames]
-    return ["\n".join(lines), *_frame_images([f["frame_path"] for f in ctx.frames], cap=valid_cap)]
+    with artifact_read_lease([ctx.video_id], purpose="mcp_moment_frames"):
+        return [
+            "\n".join(lines),
+            *_frame_images([f["frame_path"] for f in ctx.frames], cap=valid_cap),
+        ]
 
 
 @mcp.tool

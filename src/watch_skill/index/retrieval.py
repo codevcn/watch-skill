@@ -362,6 +362,7 @@ def ask_video(
     source has demonstrably changed; ``allow_stale`` opts into reading the
     historical revision anyway.
     """
+    from watch_skill.health.storage import artifact_read_lease  # noqa: PLC0415
     from watch_skill.index.store import require_current
 
     video = get_video(video_id_or_source)
@@ -372,20 +373,24 @@ def ask_video(
             fix="run watch_video/`watch-skill watch --index` on it first, or list_videos()",
         )
     freshness = require_current(video_id_or_source, allow_stale=allow_stale)
-    hits = hybrid_search(question, video_id=video["id"], k=k)
-    conn = connect()
-    try:
-        frame_rows: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for hit in hits:
-            if hit.timestamp is None or len(frame_rows) >= max_frames:
-                continue
-            for frame in frames_near(conn, video["id"], hit.timestamp, limit=1):
-                if frame["frame_path"] not in seen and Path(frame["frame_path"]).is_file():
-                    seen.add(frame["frame_path"])
-                    frame_rows.append(frame)
-    finally:
-        conn.close()
+    read_refs = [video["id"]]
+    if video.get("frames_dir"):
+        read_refs.append(Path(str(video["frames_dir"])).name)
+    with artifact_read_lease(read_refs, purpose="ask_video_retrieval"):
+        hits = hybrid_search(question, video_id=video["id"], k=k)
+        conn = connect()
+        try:
+            frame_rows: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for hit in hits:
+                if hit.timestamp is None or len(frame_rows) >= max_frames:
+                    continue
+                for frame in frames_near(conn, video["id"], hit.timestamp, limit=1):
+                    if frame["frame_path"] not in seen and Path(frame["frame_path"]).is_file():
+                        seen.add(frame["frame_path"])
+                        frame_rows.append(frame)
+        finally:
+            conn.close()
     return {
         "video": video,
         "question": question,

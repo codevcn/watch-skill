@@ -6,6 +6,7 @@ cannot express, e.g. re-normalizing text through Python).
 from __future__ import annotations
 
 import sqlite3
+import threading
 from collections.abc import Callable
 from pathlib import Path
 
@@ -503,6 +504,9 @@ def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
     )
 
 
+_MIGRATE_LOCK = threading.RLock()
+
+
 def connect(db_path: Path | None = None) -> sqlite3.Connection:
     """Open (creating + migrating if needed) the index database."""
     path = db_path if db_path is not None else get_settings().index_path
@@ -511,7 +515,8 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     enable_wal(conn)
     conn.execute("PRAGMA busy_timeout = 30000")
-    migrate(conn)
+    with _MIGRATE_LOCK:
+        migrate(conn)
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 

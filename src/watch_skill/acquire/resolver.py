@@ -8,6 +8,7 @@ both), with ffmpeg as the reliable second step.
 """
 from __future__ import annotations
 
+import shutil
 import sys
 from pathlib import Path
 
@@ -188,7 +189,6 @@ def acquire(
 
     _guard_source_network(source)
     from watch_skill.health.storage import (  # noqa: PLC0415
-        collect_storage_inventory,
         download_budget_scope,
         reserve_storage,
         safe_dir_bytes,
@@ -196,20 +196,15 @@ def acquire(
 
     cache_k = cache.cache_key(source)
     out_dir = cache.entry_dir(source, create=True)
-    pre_inv = collect_storage_inventory(include_reservations=True)
-    if pre_inv.quota_bytes > 0:
-        pre_avail = max(0, pre_inv.quota_bytes - pre_inv.total_bytes - pre_inv.active_reserved_bytes)
-        min_init = min(65536, max(1, pre_avail))
-    else:
-        min_init = 65536
     with reserve_storage(
-        estimated_bytes=min_init,
+        estimated_bytes=65536,
+        minimum_bytes=1,
         purpose="download",
         protected_refs=[source, cache_k],
         tracked_paths=[out_dir],
     ) as lease:
         max_budget = lease.remaining_budget()
-        total_allowed = (max_budget + min_init) if max_budget is not None else None
+        total_allowed = (max_budget + lease.reserved_bytes) if max_budget is not None else None
         if total_allowed is not None and total_allowed <= 0:
             raise WatchSkillError(
                 "insufficient storage headroom before starting download",
@@ -232,8 +227,6 @@ def acquire(
             return result
         except BaseException:
             if not (out_dir / cache.ENTRY_FILE).is_file():
-                import shutil  # noqa: PLC0415
-
                 shutil.rmtree(out_dir, ignore_errors=True)
             raise
 
@@ -250,16 +243,31 @@ def fetch_captions_only(source: str) -> AcquireResult:
             details={"source": source},
         )
     _guard_source_network(source)
-    from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
+    from watch_skill.health.storage import (  # noqa: PLC0415
+        download_budget_scope,
+        reserve_storage,
+        safe_dir_bytes,
+    )
 
+    out_dir = cache.entry_dir(source, create=True)
     with reserve_storage(
-        estimated_bytes=0,
+        estimated_bytes=65536,
+        minimum_bytes=1,
         purpose="download_captions",
         protected_refs=[source, cache.cache_key(source)],
-    ):
-        out_dir = cache.entry_dir(source, create=True)
-        probe = ytdlp.fetch_captions(source, out_dir)
-        return AcquireResult(
-            source=source, kind=kind, video_path=None,
-            subtitle_path=probe["subtitle_path"], info=probe["info"], acquirer="yt-dlp",
-        )
+        tracked_paths=[out_dir],
+    ) as lease:
+        max_budget = lease.remaining_budget()
+        total_allowed = (max_budget + lease.reserved_bytes) if max_budget is not None else None
+        try:
+            with download_budget_scope(total_allowed, lease):
+                probe = ytdlp.fetch_captions(source, out_dir)
+            lease.renew(planned_total_bytes=safe_dir_bytes(out_dir))
+            return AcquireResult(
+                source=source, kind=kind, video_path=None,
+                subtitle_path=probe["subtitle_path"], info=probe["info"], acquirer="yt-dlp",
+            )
+        except BaseException:
+            if not (out_dir / cache.ENTRY_FILE).is_file():
+                shutil.rmtree(out_dir, ignore_errors=True)
+            raise

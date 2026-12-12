@@ -61,17 +61,27 @@ def _require_auth(request: Request) -> None:
         )
 
 
-def _frame_payload(frame_paths: list[str], inline: int) -> list[dict[str, Any]]:
+def _frame_payload(
+    frame_paths: list[str],
+    inline: int,
+    *,
+    read_refs: tuple[str, ...] | list[str] = (),
+) -> list[dict[str, Any]]:
     """Frame descriptors: always paths, base64 inline for the first ``inline``."""
+    from watch_skill.health.storage import artifact_read_lease
+
     cap = get_settings().response_frame_cap
+    sliced = [Path(raw) for raw in frame_paths[:cap]]
+    inferred = [p.parent.name for p in sliced if p.parent.name]
+    refs = list(dict.fromkeys([*(r for r in read_refs if r), *inferred]))
     out: list[dict[str, Any]] = []
-    for i, raw in enumerate(frame_paths[:cap]):
-        path = Path(raw)
-        entry: dict[str, Any] = {"path": str(path)}
-        if i < inline and path.is_file():
-            entry["base64"] = base64.b64encode(path.read_bytes()).decode("ascii")
-            entry["media_type"] = "image/jpeg"
-        out.append(entry)
+    with artifact_read_lease(refs, purpose="rest_frame_read"):
+        for i, path in enumerate(sliced):
+            entry: dict[str, Any] = {"path": str(path)}
+            if i < inline and path.is_file():
+                entry["base64"] = base64.b64encode(path.read_bytes()).decode("ascii")
+                entry["media_type"] = "image/jpeg"
+            out.append(entry)
     return out
 
 
@@ -198,7 +208,7 @@ def create_app() -> FastAPI:
             "video_id": video_id,
             "question": req.question,
             "report": render_report(result),
-            "frames": _frame_payload(frames, req.inline_frames),
+            "frames": _frame_payload(frames, req.inline_frames, read_refs=[str(video_id or req.source)]),
             "transcript_source": result.transcript.source,
             "duration_seconds": result.metadata.duration_seconds,
         }
@@ -213,7 +223,9 @@ def create_app() -> FastAPI:
         except WatchSkillError as exc:
             raise _http_error(exc) from exc
         result["frames"] = _frame_payload(
-            [f["frame_path"] for f in result["frames"]], req.inline_frames
+            [f["frame_path"] for f in result["frames"]],
+            req.inline_frames,
+            read_refs=[str(result.get("video", {}).get("id") or req.video)],
         )
         return result
 
@@ -233,7 +245,9 @@ def create_app() -> FastAPI:
             raise _http_error(exc) from exc
         payload = result.to_dict()
         payload["frames"] = _frame_payload(
-            result.frames[: req.max_frames], min(req.inline_frames, req.max_frames)
+            result.frames[: req.max_frames],
+            min(req.inline_frames, req.max_frames),
+            read_refs=[req.video],
         )
         return payload
 
@@ -315,7 +329,9 @@ def create_app() -> FastAPI:
             "window": ctx.window,
             "segments": ctx.segments,
             "ocr": ctx.ocr,
-            "frames": _frame_payload([f["frame_path"] for f in ctx.frames], inline_frames),
+            "frames": _frame_payload(
+                [f["frame_path"] for f in ctx.frames], inline_frames, read_refs=[ctx.video_id]
+            ),
         }
 
     @app.get("/v1/search", tags=["video"])

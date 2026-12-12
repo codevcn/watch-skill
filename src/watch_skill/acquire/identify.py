@@ -31,9 +31,12 @@ from watch_skill.identity import (
 
 def _known_digest(source: str, observed: Fingerprint) -> str | None:
     """The digest the index already holds for this alias, if still valid."""
+    from watch_skill.config import get_settings  # noqa: PLC0415
     from watch_skill.index.db import connect  # noqa: PLC0415
     from watch_skill.index.revisions import get_alias_state, get_revision  # noqa: PLC0415
 
+    if not get_settings().index_path.is_file():
+        return None
     try:
         conn = connect()
     except Exception:  # noqa: BLE001 - identity must not depend on a writable index

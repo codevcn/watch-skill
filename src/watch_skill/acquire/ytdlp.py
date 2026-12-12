@@ -45,13 +45,26 @@ def is_breakage(stderr: str) -> bool:
 def _run_yt_dlp(args: list[str], url: str, timeout: float = 3600.0) -> subprocess.CompletedProcess[str]:
     """Run yt-dlp with progress echoed to our stderr and stderr captured."""
     from watch_skill.health.binaries import prepend_bin_dir_to_path
+    from watch_skill.health.storage import (
+        current_download_budget,
+        run_subprocess_with_storage_budget,
+    )
 
     prepend_bin_dir_to_path()  # yt-dlp must find the managed deno for YouTube n-sig
     yt_dlp = require_binary("yt-dlp")
     cmd = [str(yt_dlp), *args, "--", url]
-    result = subprocess.run(
-        cmd, capture_output=True, text=True, timeout=timeout,
-        encoding="utf-8", errors="replace",
+    tracked_dir: Path | None = None
+    if "-o" in args:
+        idx = args.index("-o")
+        if idx + 1 < len(args):
+            tracked_dir = Path(args[idx + 1]).parent
+    ctx_max, ctx_lease = current_download_budget()
+    result = run_subprocess_with_storage_budget(
+        cmd,
+        tracked_dir=tracked_dir,
+        timeout=timeout,
+        max_bytes=ctx_max,
+        lease=ctx_lease,
     )
     if result.stderr:
         print(result.stderr, file=sys.stderr, end="")

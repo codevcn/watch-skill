@@ -18,7 +18,7 @@ import zipfile
 from pathlib import Path
 
 from watch_skill.config import get_settings
-from watch_skill.errors import DependencyError
+from watch_skill.errors import DependencyError, WatchSkillError
 
 YT_DLP_RELEASE_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/"
 FFMPEG_PORTABLE_ZIP_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
@@ -78,21 +78,47 @@ def require_binary(name: str) -> Path:
 
 
 def _download_file(url: str, dest: Path, timeout: float = 600.0) -> Path:
-    """Stream ``url`` to ``dest`` (atomic: temp file then rename)."""
+    """Stream ``url`` to ``dest`` (atomic: temp file then rename) within storage quota."""
     import httpx  # lazy: keeps `watch-skill --help` under the cold-start budget
 
+    from watch_skill.health.storage import reserve_storage, safe_dir_bytes  # noqa: PLC0415
     from watch_skill.policy import Channel, guard_egress  # noqa: PLC0415
 
     guard_egress(Channel.SOURCE)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
+    base_dir_bytes = safe_dir_bytes(tmp.parent)
     try:
-        with httpx.stream("GET", url, follow_redirects=True, timeout=timeout) as resp:
-            resp.raise_for_status()
-            with tmp.open("wb") as fh:
-                for chunk in resp.iter_bytes(1024 * 256):
-                    fh.write(chunk)
-        tmp.replace(dest)
+        with reserve_storage(
+            estimated_bytes=65536,
+            minimum_bytes=1,
+            purpose="binary_download",
+            protected_refs=[dest.name],
+            tracked_paths=[tmp.parent],
+        ) as lease:
+            cur_ceiling = int(lease.tracked_ceiling)
+            written = 0
+            with httpx.stream("GET", url, follow_redirects=True, timeout=timeout) as resp:
+                resp.raise_for_status()
+                raw_cl = resp.headers.get("content-length")
+                if raw_cl and raw_cl.strip().isdigit():
+                    cl = int(raw_cl.strip())
+                    cur_ceiling = lease.reserve_ahead(cl, slab_bytes=cl)
+                with tmp.open("wb") as fh:
+                    for chunk in resp.iter_bytes(1024 * 256):
+                        if not chunk:
+                            continue
+                        next_total = written + len(chunk)
+                        if (base_dir_bytes + next_total) > cur_ceiling:
+                            fh.flush()
+                            cur_ceiling = lease.reserve_ahead(len(chunk))
+                        fh.write(chunk)
+                        written = next_total
+            lease.renew(planned_total_bytes=base_dir_bytes + written)
+            tmp.replace(dest)
+    except WatchSkillError:
+        tmp.unlink(missing_ok=True)
+        raise
     except httpx.HTTPError as exc:
         tmp.unlink(missing_ok=True)
         raise DependencyError(

@@ -515,12 +515,20 @@ def check_index_integrity(fix: bool = True) -> CheckResult:
     import sqlite3
 
     from watch_skill.index.db import connect
+    from watch_skill.index.store import recover_frame_swap_journals
 
     settings = get_settings()
     if not settings.index_path.is_file():
         return CheckResult("index", "ok", "no index yet — nothing to repair")
     repairs: list[str] = []
     problems: list[str] = []
+    swap_stats = recover_frame_swap_journals(dry_run=not fix)
+    if fix and (swap_stats["committed"] or swap_stats["rolled_back"]):
+        repairs.append(
+            f"reconciled interrupted frame swap(s) (committed={swap_stats['committed']}, rolled_back={swap_stats['rolled_back']})"
+        )
+    elif not fix and swap_stats["pending"]:
+        problems.append(f"{swap_stats['pending']} interrupted frame swap journal(s) pending recovery")
     try:
         conn = connect()
     except sqlite3.OperationalError as exc:

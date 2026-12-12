@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import sqlite3
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -27,28 +29,105 @@ def video_id_for(source: str) -> str:
     return hashlib.sha256(source.strip().encode("utf-8")).hexdigest()[:16]
 
 
-def _persist_frames(result: WatchResult, video_id: str) -> tuple[Path, Path | None]:
+def _swap_journals_dir(data_dir: Path | None = None) -> Path:
+    root = data_dir if data_dir is not None else get_settings().data_dir
+    return root / ".swap_journals"
+
+
+def _write_swap_journal(journal_path: Path, payload: dict[str, Any]) -> None:
+    journal_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = journal_path.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, ensure_ascii=False))
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
+    os.replace(tmp, journal_path)
+
+
+def recover_frame_swap_journals(
+    video_id: str | None = None,
+    *,
+    dry_run: bool = False,
+) -> dict[str, int]:
+    """Replay or roll back interrupted frame-directory swaps against index.db commit tokens."""
+    from watch_skill.index.db import get_meta  # noqa: PLC0415
+
+    jdir = _swap_journals_dir()
+    if not jdir.is_dir():
+        return {"committed": 0, "rolled_back": 0, "pending": 0}
+    pattern = f"{video_id}.json" if video_id else "*.json"
+    journals = sorted(jdir.glob(pattern))
+    if not journals:
+        return {"committed": 0, "rolled_back": 0, "pending": 0}
+    if dry_run:
+        return {"committed": 0, "rolled_back": 0, "pending": len(journals)}
+
+    committed = 0
+    rolled_back = 0
+    conn = connect()
+    try:
+        for jpath in journals:
+            try:
+                entry = json.loads(jpath.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                jpath.unlink(missing_ok=True)
+                continue
+            vid = str(entry.get("video_id") or jpath.stem)
+            tx_id = str(entry.get("tx_id") or "")
+            dest = Path(str(entry["dest"]))
+            staging = Path(str(entry["staging"])) if entry.get("staging") else None
+            previous = Path(str(entry["previous"])) if entry.get("previous") else None
+            had_dest_before = bool(entry.get("had_dest_before"))
+
+            committed_tx = get_meta(conn, f"frame_commit:{vid}")
+            if tx_id and committed_tx == tx_id:
+                if previous is not None and previous.exists():
+                    shutil.rmtree(previous, ignore_errors=True)
+                if staging is not None and staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
+                jpath.unlink(missing_ok=True)
+                committed += 1
+            else:
+                if previous is not None and previous.exists():
+                    if dest.exists():
+                        shutil.rmtree(dest, ignore_errors=True)
+                    os.replace(previous, dest)
+                elif not had_dest_before and dest.exists():
+                    shutil.rmtree(dest, ignore_errors=True)
+                if staging is not None and staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
+                jpath.unlink(missing_ok=True)
+                rolled_back += 1
+    finally:
+        conn.close()
+    return {"committed": committed, "rolled_back": rolled_back, "pending": 0}
+
+
+def _maybe_recover_pending_swaps() -> None:
+    jdir = _swap_journals_dir()
+    if jdir.is_dir():
+        try:
+            with os.scandir(jdir) as it:
+                has_journal = any(e.name.endswith(".json") for e in it)
+        except OSError:
+            has_journal = False
+        if has_journal:
+            recover_frame_swap_journals()
+
+
+def _persist_frames(
+    result: WatchResult,
+    video_id: str,
+    *,
+    tx_id: str | None = None,
+) -> tuple[Path, Path | None]:
     """Copy kept frames out of the throwaway work dir into managed storage.
 
-    Staged through a private directory and swapped in at the end. Wiping the
-    destination first looked simpler but destroyed the very files it was about
-    to copy in two ways:
-
-    * re-indexing the same WatchResult — the retry path — reads frames whose
-      paths this function already repointed *into* the destination, so the
-      wipe deleted its own inputs;
-    * two processes indexing the same video race, because the id is derived
-      from content and both land on one directory.
-
-    Either way the copy failed with a bare FileNotFoundError and the index
-    kept a row pointing at frames that were no longer there.
-
-    Returns the destination and, when one existed, the directory holding the
-    frames it displaced. The caller owns that directory: it must call
-    :func:`_commit_frames` once the database has committed, or
-    :func:`_rollback_frames` if it has not. Deleting the displaced frames here
-    is what let a rolled-back transaction leave committed `frame_path` rows
-    pointing at files this function had already removed.
+    Staged through a private directory, recorded in an atomic swap journal
+    before renaming, and finalized only after ``index.db`` commits.
     """
     frames_root = get_settings().data_dir / "frames"
     dest = frames_root / video_id
@@ -58,6 +137,10 @@ def _persist_frames(result: WatchResult, video_id: str) -> tuple[Path, Path | No
 
     frames_root.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{video_id}.", dir=frames_root))
+    swap_tx = tx_id or uuid.uuid4().hex
+    previous = dest.with_name(f".{video_id}.old-{os.getpid()}")
+    journal_path = _swap_journals_dir() / f"{video_id}.json"
+    had_dest_before = dest.exists()
     try:
         # Sources may live in the work dir (first pass) or already inside
         # dest (a retry); staging elsewhere means both read fine.
@@ -68,9 +151,20 @@ def _persist_frames(result: WatchResult, video_id: str) -> tuple[Path, Path | No
             shutil.copy2(src_frame, target)
             copied.append((frame, target))
 
-        # Swap: the window where dest is absent is a rename wide, not a copy.
-        previous = dest.with_name(f".{video_id}.old-{os.getpid()}")
-        if dest.exists():
+        _write_swap_journal(
+            journal_path,
+            {
+                "video_id": video_id,
+                "tx_id": swap_tx,
+                "dest": str(dest),
+                "staging": str(staging),
+                "previous": str(previous),
+                "had_dest_before": had_dest_before,
+            },
+        )
+
+        # Swap: the window where dest is absent is covered by the swap journal.
+        if had_dest_before:
             os.replace(dest, previous)
         try:
             os.replace(staging, dest)
@@ -78,6 +172,7 @@ def _persist_frames(result: WatchResult, video_id: str) -> tuple[Path, Path | No
             if previous.exists():  # put the old frames back rather than lose both
                 os.replace(previous, dest)
             shutil.rmtree(previous, ignore_errors=True)
+            journal_path.unlink(missing_ok=True)
             raise
 
         for frame, target in copied:
@@ -87,30 +182,30 @@ def _persist_frames(result: WatchResult, video_id: str) -> tuple[Path, Path | No
     return dest, (previous if previous.exists() else None)
 
 
-def _commit_frames(previous: Path | None) -> None:
-    """Drop the displaced frames. Safe only once the database has committed."""
+def _commit_frames(previous: Path | None, *, video_id: str | None = None) -> None:
+    """Drop the displaced frames and remove swap journal. Safe only after DB commit."""
     if previous is not None:
         shutil.rmtree(previous, ignore_errors=True)
+        if video_id is None and previous.name.startswith(".") and ".old-" in previous.name:
+            video_id = previous.name[1:].split(".old-", 1)[0]
+    if video_id is not None:
+        (_swap_journals_dir() / f"{video_id}.json").unlink(missing_ok=True)
 
 
-def _rollback_frames(dest: Path, previous: Path | None) -> None:
-    """Undo a frame swap whose database transaction did not commit.
-
-    The published directory goes back to exactly what was there before the
-    call, so rows committed by an earlier successful index keep resolving. A
-    video indexed for the first time has nothing to restore, and its frames
-    are removed rather than left behind as an orphan directory no row names.
-    """
+def _rollback_frames(dest: Path, previous: Path | None, *, video_id: str | None = None) -> None:
+    """Undo a frame swap whose database transaction did not commit."""
+    vid = video_id or dest.name
     try:
-        if previous is not None:
+        if previous is not None and previous.exists():
             shutil.rmtree(dest, ignore_errors=True)
             os.replace(previous, dest)
-        else:
+        elif previous is None:
             shutil.rmtree(dest, ignore_errors=True)
     except OSError:
         # A rollback that cannot complete must not mask the original failure;
-        # the displaced frames are still on disk under their `.old-` name.
-        pass
+        # the displaced frames and journal remain intact for recovery.
+        return
+    (_swap_journals_dir() / f"{vid}.json").unlink(missing_ok=True)
 
 
 def bump_index_generation(conn: sqlite3.Connection, video_id: str) -> None:
@@ -225,6 +320,8 @@ def _index_texts(conn: sqlite3.Connection, video_id: str, items: list[tuple]) ->
     Embeds with the model pinned in the index meta (set on first write) so
     every vector in one index comes from one model.
     """
+    if not items:
+        return
     from watch_skill.index.db import get_meta, set_meta
     from watch_skill.index.textnorm import normalize_for_search
 
@@ -373,6 +470,9 @@ def index_watch_result(result: WatchResult, describe_scenes: bool = True) -> str
         purpose="index_commit",
         protected_refs=protected,
     ):
+        recover_frame_swap_journals()
+        from watch_skill.index.db import set_meta  # noqa: PLC0415
+
         conn = connect()
         try:
             with conn:
@@ -381,20 +481,22 @@ def index_watch_result(result: WatchResult, describe_scenes: bool = True) -> str
                     conn.execute("SELECT 1 FROM videos WHERE id = ?", (video_id,)).fetchone()
                     is not None
                 )
-            frames_dir, displaced = _persist_frames(result, video_id)
+            swap_tx = uuid.uuid4().hex
+            frames_dir, displaced = _persist_frames(result, video_id, tx_id=swap_tx)
             try:
                 with conn:
                     _insert_video(conn, result, video_id, frames_dir)
                     items = _insert_derived(conn, result, video_id)
                     _index_texts(conn, video_id, items)
+                    set_meta(conn, f"frame_commit:{video_id}", swap_tx)
             except BaseException:
                 # The rows rolled back, so the frames must too. Without this the
                 # database keeps the previous scene rows while their frame files
                 # have already been replaced, and a committed frame_path resolves
                 # to nothing.
-                _rollback_frames(frames_dir, displaced)
+                _rollback_frames(frames_dir, displaced, video_id=video_id)
                 raise
-            _commit_frames(displaced)
+            _commit_frames(displaced, video_id=video_id)
             if describe_scenes:
                 with conn:
                     _maybe_describe_scenes(conn, video_id)
@@ -532,6 +634,7 @@ def _lookup_row(conn: sqlite3.Connection, video_id_or_source: str) -> dict[str, 
 
 def get_video(video_id_or_source: str) -> dict[str, Any] | None:
     """Look up a video row by id or by original source string."""
+    _maybe_recover_pending_swaps()
     conn = connect()
     try:
         return _lookup_row(conn, video_id_or_source)

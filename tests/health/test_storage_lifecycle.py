@@ -928,3 +928,347 @@ def test_r2_dry_run_wal_shm_invariance_ancestor_junction_and_crash_recovery(
     assert not (fdir / "new_0000.jpg").exists()
 
 
+def test_r3_concurrent_production_downloads_cannot_double_spend_quota(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """R3-A01: Concurrent chunked downloads, binaries, captions, and oversized child procs cannot bypass quota."""
+    import httpx
+
+    from watch_skill.acquire import cobalt, resolver, ytdlp
+    from watch_skill.health import binaries
+
+    data_dir = tmp_path / "r3_quota_data"
+    data_dir.mkdir()
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("WATCHSKILL_MIN_FREE_BYTES", "0")
+    monkeypatch.setenv("WATCHSKILL_CACHE_MAX_BYTES", "1000000")
+    monkeypatch.setenv("WATCHSKILL_COBALT_API_URL", "https://cobalt.local/api")
+    config.reset_settings()
+
+    base_used = storage.collect_storage_inventory(include_reservations=False).total_bytes
+    headroom = 140_000
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", str(base_used + headroom))
+    config.reset_settings()
+
+    # 1. Two concurrent chunked cobalt downloads without Content-Length: combined writes must NOT double-spend headroom.
+    orig_ytdlp_dl = ytdlp.download
+    monkeypatch.setattr(ytdlp, "download", lambda *_a, **_kw: (_ for _ in ()).throw(
+        __import__("watch_skill.errors", fromlist=["AcquisitionError"]).AcquisitionError("force cobalt", code="acquire.force")
+    ))
+    monkeypatch.setattr(cobalt, "_request_media_url", lambda u, timeout=60.0: u)
+
+    dl1_chunk1_written = threading.Event()
+    allow_finish = threading.Event()
+    outcomes: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, idx: int) -> None:
+            self.headers: dict[str, str] = {}
+            self._idx = idx
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def iter_bytes(self, _chunk_size: int = 65536):
+            yield b"A" * 80_000
+            if self._idx == 1:
+                dl1_chunk1_written.set()
+                allow_finish.wait(timeout=5.0)
+            yield b"B" * 30_000
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    call_counter = {"n": 0}
+    counter_lock = threading.Lock()
+
+    def fake_stream(_method: str, _url: str, **_kw):
+        with counter_lock:
+            call_counter["n"] += 1
+            idx = call_counter["n"]
+        return _FakeResp(idx)
+
+    monkeypatch.setattr(httpx, "stream", fake_stream)
+
+    def _run_dl(url: str) -> None:
+        try:
+            resolver.acquire(url, use_cache=False)
+            outcomes.append("ok")
+        except WatchSkillError as exc:
+            outcomes.append(exc.code)
+
+    t1 = threading.Thread(target=_run_dl, args=("https://example.com/v1",))
+    t1.start()
+    assert dl1_chunk1_written.wait(timeout=5.0)
+    _run_dl("https://example.com/v2")
+    allow_finish.set()
+    t1.join(timeout=5.0)
+
+    final_used = storage.collect_storage_inventory(include_reservations=False).total_bytes
+    assert final_used <= base_used + headroom + 8192, f"quota blown by concurrent writers: {final_used} > {base_used + headroom}"
+    assert "ok" in outcomes and "storage.quota_exceeded" in outcomes, (
+        f"expected one winner and one quota_exceeded rejection, got {outcomes}"
+    )
+
+    # Clear cache before next checks.
+    clean.clean_cache(all_entries=True, dry_run=False)
+
+    # 2. health/binaries._download_file enforces storage quota on streamed bytes.
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", str(storage.collect_storage_inventory().total_bytes + 40_000))
+    config.reset_settings()
+
+    class _BigBinResp:
+        headers = {"content-length": "90000"}
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def iter_bytes(self, _sz: int = 65536):
+            yield b"Z" * 90_000
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(httpx, "stream", lambda *_a, **_kw: _BigBinResp())
+    with pytest.raises(WatchSkillError) as bin_err:
+        binaries._download_file("https://example.com/tool.zip", data_dir / "bin" / "tool.zip")
+    assert bin_err.value.code == "storage.quota_exceeded"
+    assert not (data_dir / "bin" / "tool.zip").exists()
+
+    # 3. Real yt-dlp child subprocess growing multi-file work dir past quota is killed mid-flight.
+    monkeypatch.setattr(ytdlp, "download", orig_ytdlp_dl)
+    clean.clean_cache(all_entries=True, dry_run=False)
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", str(storage.collect_storage_inventory().total_bytes + 50_000))
+    config.reset_settings()
+    out_yt = data_dir / "cache" / "yt_over"
+    out_yt.mkdir(parents=True, exist_ok=True)
+    fake_ytdlp_py = tmp_path / "grow_writer.py"
+    fake_ytdlp_py.write_text(
+        "import time, pathlib\n"
+        f"d = pathlib.Path({str(out_yt)!r})\n"
+        "(d / 'media.en.vtt').write_bytes(b'V' * 30000)\n"
+        "(d / 'media.mp4.part').write_bytes(b'P' * 40000)\n"
+        "time.sleep(5.0)\n",
+        encoding="utf-8",
+    )
+    fake_ytdlp_cmd = tmp_path / "fake-ytdlp.cmd"
+    if sys.platform == "win32":
+        fake_ytdlp_cmd.write_text(f'@echo off\n"{sys.executable}" "{fake_ytdlp_py}"\n', encoding="utf-8")
+    else:
+        fake_ytdlp_cmd.write_text(f'#!/bin/sh\n"{sys.executable}" "{fake_ytdlp_py}"\n', encoding="utf-8")
+        fake_ytdlp_cmd.chmod(0o755)
+
+    monkeypatch.setattr(ytdlp, "require_binary", lambda name: fake_ytdlp_cmd)
+    with storage.reserve_storage(
+        estimated_bytes=16384, minimum_bytes=1, purpose="test_yt_over", tracked_paths=[out_yt]
+    ) as yt_lease:
+        with storage.download_budget_scope(50_000, yt_lease):
+            with pytest.raises(WatchSkillError) as yt_err:
+                ytdlp.download("https://example.com/oversize", out_yt, audio_only=True)
+            assert yt_err.value.code == "storage.quota_exceeded"
+
+    # 4. fetch_captions_only rejects under exhausted quota BEFORE invoking yt-dlp.
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", "1")
+    config.reset_settings()
+    monkeypatch.setattr(ytdlp, "fetch_captions", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("captions must be blocked under zero headroom")))
+    with pytest.raises(WatchSkillError) as cap_err:
+        resolver.fetch_captions_only("https://example.com/captions_over")
+    assert cap_err.value.code == "storage.quota_exceeded"
+
+
+def test_r3_artifact_read_lease_fail_closed_and_protects_until_bytes_encoded(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """R3-A02: Read leases never fail-open and protect frame bytes until MCP/REST encode finishes."""
+    fresh_data = tmp_path / "brand_new_data_dir"
+    assert not fresh_data.exists()
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(fresh_data))
+    monkeypatch.setenv("WATCHSKILL_MIN_FREE_BYTES", "0")
+    config.reset_settings()
+
+    # 1. Missing data_dir on first run still creates and holds a real active lease (NOT skipped!).
+    with storage.artifact_read_lease(["first_vid"], purpose="first_use"):
+        leases = storage._read_active_leases(fresh_data)
+        assert any("first_vid" in (lease_item.get("protected_refs") or []) for lease_item in leases)
+
+    # 2. Storage lock failure inside artifact_read_lease MUST fail closed (raise WatchSkillError, never yield).
+    @storage.contextmanager
+    def broken_lock(*_a, **_kw):
+        raise WatchSkillError("lock timeout", code="storage.lock_timeout", fix="retry")
+        yield
+
+    monkeypatch.setattr(storage, "storage_lock", broken_lock)
+    with pytest.raises(WatchSkillError) as lock_err:
+        with storage.artifact_read_lease(["vid_fail"], purpose="read"):
+            pytest.fail("artifact_read_lease must never yield when lease creation fails")
+    assert lock_err.value.code == "storage.lock_timeout"
+    monkeypatch.undo()
+
+    # Re-apply env after undo.
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(fresh_data))
+    monkeypatch.setenv("WATCHSKILL_MIN_FREE_BYTES", "0")
+    config.reset_settings()
+
+    # 3. MCP _frame_images buffers bytes under lease so post-call frame deletion cannot break serialization.
+    from PIL import Image as PILImage
+
+    from watch_skill.index.db import connect as idx_connect
+
+    fdir = fresh_data / "frames" / "vid_buf"
+    fdir.mkdir(parents=True)
+    img_path = fdir / "frame_0000.jpg"
+    PILImage.new("RGB", (32, 32), (10, 200, 30)).save(img_path)
+
+    conn = idx_connect()
+    with conn:
+        conn.execute(
+            "INSERT INTO videos (id, source, title, duration_seconds, frames_dir) VALUES (?,?,?,?,?)",
+            ("vid_buf", "buf.mp4", "Buf", 5.0, str(fdir)),
+        )
+        conn.execute(
+            "INSERT INTO scenes (video_id, scene_id, timestamp, frame_path, phash, reason) VALUES (?,?,?,?,?,?)",
+            ("vid_buf", 0, 1.0, str(img_path), "0", "scene"),
+        )
+    conn.close()
+
+    res_mcp = mcp_server.get_moment("vid_buf", "1")
+    imgs = [item for item in res_mcp if hasattr(item, "to_image_content")]
+    assert len(imgs) == 1
+    # REST _frame_payload also holds read lease across inline base64 encoding.
+    seen_rest_leases: list[list[str]] = []
+    orig_encode = __import__("base64").b64encode
+
+    def spy_b64(data: bytes) -> bytes:
+        seen_rest_leases.append(
+            [ref for lease_item in storage._read_active_leases(fresh_data) for ref in (lease_item.get("protected_refs") or [])]
+        )
+        return orig_encode(data)
+
+    monkeypatch.setattr("watch_skill.surfaces.api.app.base64.b64encode", spy_b64)
+    rest_client = TestClient(create_app())
+    rest_r = rest_client.get("/v1/videos/vid_buf/moment", params={"timestamp": "1", "inline_frames": 1})
+    assert rest_r.status_code == 200
+    assert seen_rest_leases and "vid_buf" in seen_rest_leases[0]
+    assert rest_r.json()["frames"][0].get("base64")
+
+    # Delete the file on disk AFTER get_moment returned; MCP image content must already be safely buffered.
+    img_path.unlink()
+    content = imgs[0].to_image_content()
+    assert len(content.data) > 20
+
+
+def test_r3_coherent_job_snapshot_and_child_crash_frame_swap_journal(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """R3-A03: Torn SQLite snapshot fails closed cleanly, and real os._exit crashes self-heal via swap journal."""
+    data_dir = tmp_path / "r3_crash_data"
+    data_dir.mkdir()
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("WATCHSKILL_MIN_FREE_BYTES", "0")
+    config.reset_settings()
+
+    # 1. Torn concurrent WAL snapshot test: mutate DB mtime/size mid-snapshot -> readonly_sqlite_snapshot refuses tear & active_job_guards returns guards_readable=False.
+    jobs_store.submit("watch", {"source": "https://example.com/active.mp4"})
+    orig_copy2 = storage.shutil.copy2
+
+    def mutating_copy2(src, dst, *a, **kw):
+        out = orig_copy2(src, dst, *a, **kw)
+        if str(src).endswith("jobs.db"):
+            wal = Path(f"{src}-wal")
+            wal.write_bytes((wal.read_bytes() if wal.is_file() else b"") + b"\x00" * 64)
+        return out
+
+    monkeypatch.setattr(storage.shutil, "copy2", mutating_copy2)
+    _, _, guards_ok = storage.active_job_guards()
+    assert guards_ok is False, "active_job_guards must fail closed when WAL mutates mid-snapshot"
+    monkeypatch.undo()
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(data_dir))
+    config.reset_settings()
+
+    # Re-create clean DB & initial committed video row + committed old frames.
+    import shutil as _shutil
+
+    _shutil.rmtree(data_dir)
+    data_dir.mkdir()
+    from watch_skill.index.db import connect as idx_connect
+    from watch_skill.index.store import recover_frame_swap_journals
+
+    fdir = data_dir / "frames" / "vid_crash"
+    fdir.mkdir(parents=True)
+    (fdir / "old_0000.jpg").write_bytes(b"OLD_COMMITTED" * 20)
+    conn = idx_connect()
+    with conn:
+        conn.execute(
+            "INSERT INTO videos (id, source, title, duration_seconds, frames_dir) VALUES (?,?,?,?,?)",
+            ("vid_crash", "crash.mp4", "Crash", 5.0, str(fdir)),
+        )
+        conn.execute(
+            "INSERT INTO scenes (video_id, scene_id, timestamp, frame_path, phash, reason) VALUES (?,?,?,?,?,?)",
+            ("vid_crash", 0, 1.0, str(fdir / "old_0000.jpg"), "0", "old"),
+        )
+    conn.close()
+
+    # Child runner helper for three real os._exit(1) crash points.
+    env_c = os.environ.copy()
+    env_c["WATCHSKILL_DATA_DIR"] = str(data_dir)
+    env_c["WATCHSKILL_OFFLINE"] = "1"
+
+    for crash_mode in ("before_new_replace", "before_db_commit", "after_db_commit"):
+        new_src = tmp_path / f"work_{crash_mode}"
+        new_src.mkdir(exist_ok=True)
+        new_f = new_src / f"{crash_mode}_0000.jpg"
+        new_f.write_bytes(f"NEW_{crash_mode}".encode() * 20)
+        child_script = (
+            "import os\nfrom pathlib import Path\n"
+            "from watch_skill import config\n"
+            "from watch_skill.acquire import AcquireResult\n"
+            "from watch_skill.acquire.sources import SourceKind\n"
+            "from watch_skill.perceive.types import Frame, PerceptionResult, VideoMetadata\n"
+            "from watch_skill.transcribe.types import Transcript\n"
+            "from watch_skill.watch import WatchResult\n"
+            "from watch_skill.index import store\n"
+            "config.reset_settings()\n"
+            f"mode = {crash_mode!r}\n"
+            "orig_replace = os.replace\n"
+            "def crash_replace(src, dst):\n"
+            "    orig_replace(src, dst)\n"
+            "    if mode == 'before_new_replace' and '.old-' in str(dst):\n"
+            "        os._exit(91)\n"
+            "os.replace = crash_replace\n"
+            "meta = VideoMetadata(duration_seconds=5.0, width=320, height=180, fps=10.0, codec='h264', has_audio=False, size_bytes=10)\n"
+            f"res = WatchResult(acquisition=AcquireResult(source='crash.mp4', kind=SourceKind.LOCAL_FILE, video_path=Path({str(new_f)!r}), acquirer='local'), "
+            f"metadata=meta, perception=PerceptionResult(source='crash.mp4', metadata=meta, frames=[Frame(index=0, timestamp_seconds=1.0, path=Path({str(new_f)!r}), scene_id=0, phash='0', reason=mode)], scene_count=1, candidate_count=1, deduped_count=0, engine='uniform'), "
+            "transcript=Transcript(segments=[], source='none'), work_dir=Path('.'))\n"
+            "if mode in ('before_new_replace', 'before_db_commit'):\n"
+            "    dest, prev = store._persist_frames(res, 'vid_crash')\n"
+            "    os._exit(92)\n"
+            "orig_commit_frames = store._commit_frames\n"
+            "def crash_after_commit(_prev, **_kw):\n"
+            "    os._exit(93)\n"
+            "store._commit_frames = crash_after_commit\n"
+            "store._video_id_for_result = lambda _c, _r: 'vid_crash'\n"
+            "store.index_watch_result(res, describe_scenes=False)\n"
+        )
+        cp = subprocess.run([sys.executable, "-c", child_script], env=env_c, timeout=15, check=False)
+        assert cp.returncode in (91, 92, 93), f"expected simulated os._exit crash, got {cp.returncode}"
+
+        # Run recovery and verify DB vs disk frame consistency.
+        recover_frame_swap_journals()
+        chk = idx_connect()
+        try:
+            row_paths = [Path(r["frame_path"]) for r in chk.execute("SELECT frame_path FROM scenes WHERE video_id='vid_crash'")]
+        finally:
+            chk.close()
+        assert row_paths and all(p.is_file() for p in row_paths), f"{crash_mode}: dangling frame_path after crash recovery: {row_paths}"
+        if crash_mode in ("before_new_replace", "before_db_commit"):
+            assert (fdir / "old_0000.jpg").is_file()
+        else:
+            assert new_f.name in {p.name for p in row_paths}
+
+

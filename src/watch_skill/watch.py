@@ -168,7 +168,7 @@ def watch(
 
     progress("extracting frames (scenes, dedup, OCR)", 0.35)
     from watch_skill.config import get_settings  # noqa: PLC0415
-    from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
+    from watch_skill.health.storage import reserve_storage, safe_dir_bytes  # noqa: PLC0415
 
     settings = get_settings()
     frame_est_cnt = max(1, min(int(max_frames or settings.frame_cap), int(settings.frame_cap)))
@@ -181,7 +181,7 @@ def watch(
         purpose="watch",
         protected_refs=[source, work_dir.name],
         tracked_paths=[work_dir],
-    ):
+    ) as watch_lease:
         try:
             perception: PerceptionResult | None = None
             if not transcript_only and acq.video_path is not None:
@@ -210,6 +210,8 @@ def watch(
                     code="perceive.cancelled",
                     fix="retry watch_video if cancellation was unintentional",
                 )
+            if audio_est_bytes > 0:
+                watch_lease.renew(planned_total_bytes=safe_dir_bytes(work_dir) + audio_est_bytes)
             progress("transcribing (captions -> local whisper)", 0.7)
             transcript = get_transcript(
                 acq.video_path,

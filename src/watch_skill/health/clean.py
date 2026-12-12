@@ -184,6 +184,7 @@ def clean_cache(all_entries: bool = False, dry_run: bool = False) -> CleanReport
 def clean_orphan_frames(dry_run: bool = False) -> CleanReport:
     """Remove frame dirs whose video is no longer in the index (preserving active jobs)."""
     from watch_skill.index.db import connect
+    from watch_skill.index.store import recover_frame_swap_journals
 
     report = CleanReport()
     settings = get_settings()
@@ -196,6 +197,8 @@ def clean_orphan_frames(dry_run: bool = False) -> CleanReport:
             return report
         if not frames_root.is_dir():
             return report
+        if not dry_run:
+            recover_frame_swap_journals(dry_run=False)
         protected_refs, _, jobs_ok = active_job_guards()
         if not jobs_ok:
             report.warnings.append("jobs/leases unreadable; refusing destructive orphan sweep")
@@ -224,6 +227,9 @@ def clean_orphan_frames(dry_run: bool = False) -> CleanReport:
 
         for directory in frames_root.iterdir():
             if not directory.is_dir():
+                continue
+            if directory.name.startswith("."):
+                report.kept.append(str(directory))
                 continue
             if is_symlink_or_junction(directory):
                 report.kept.append(f"{directory} (skipped: symlink/junction)")

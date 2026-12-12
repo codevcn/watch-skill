@@ -1,7 +1,6 @@
 """Direct ffmpeg pull: media URLs and HLS/DASH manifests, incl. bounded live capture."""
 from __future__ import annotations
 
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -25,7 +24,10 @@ def ffmpeg_pull(
     which would otherwise download forever. Stream-copies when possible and
     falls back to transcoding only if the container rejects the codecs.
     """
-    from watch_skill.health.storage import current_download_budget  # noqa: PLC0415
+    from watch_skill.health.storage import (  # noqa: PLC0415
+        current_download_budget,
+        run_subprocess_with_storage_budget,
+    )
 
     ctx_max, ctx_lease = current_download_budget()
     max_bytes = max_bytes if max_bytes is not None else ctx_max
@@ -40,16 +42,22 @@ def ffmpeg_pull(
         base += ["-fs", str(int(max_bytes))]
 
     copy_cmd = base + ["-c", "copy", "-movflags", "+faststart", str(dest)]
-    result = subprocess.run(
-        copy_cmd, capture_output=True, text=True, timeout=timeout,
-        encoding="utf-8", errors="replace",
+    result = run_subprocess_with_storage_budget(
+        copy_cmd,
+        tracked_dir=dest.parent,
+        timeout=timeout,
+        max_bytes=max_bytes,
+        lease=lease,
     )
     if result.returncode != 0 or not dest.is_file() or dest.stat().st_size == 0:
         print("[watch-skill] stream copy failed — transcoding…", file=sys.stderr)
         transcode_cmd = base + ["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", str(dest)]
-        result = subprocess.run(
-            transcode_cmd, capture_output=True, text=True, timeout=timeout,
-            encoding="utf-8", errors="replace",
+        result = run_subprocess_with_storage_budget(
+            transcode_cmd,
+            tracked_dir=dest.parent,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            lease=lease,
         )
     if result.returncode != 0 or not dest.is_file() or dest.stat().st_size == 0:
         dest.unlink(missing_ok=True)
