@@ -5,14 +5,18 @@ functional gap). Model size auto-selects from available RAM/VRAM.
 """
 from __future__ import annotations
 
+import inspect
 import os
 import shutil
 import subprocess
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 from watch_skill.errors import TranscriptionError, WatchSkillError
 from watch_skill.transcribe.types import Segment, Transcript, Word
+
+_WHISPER_TOKENS = ("tokenizer.json", "vocabulary.txt", "vocabulary.json")
 
 _WHISPER_MODEL_BYTES: dict[str, int] = {
     "tiny": 80 * 1024 * 1024,
@@ -131,6 +135,62 @@ def requested_device() -> str | None:
     return requested if requested in {"cpu", "cuda"} else None
 
 
+def _hf_hub_cache_dir() -> Path:
+    hub_env = os.environ.get("HF_HUB_CACHE", "").strip()
+    if hub_env:
+        return Path(hub_env)
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if hf_home:
+        return Path(hf_home) / "hub"
+    return Path.home() / ".cache" / "huggingface" / "hub"
+
+
+def _has_complete_whisper_files(model_dir: Path) -> bool:
+    if not model_dir.is_dir():
+        return False
+    bin_file = model_dir / "model.bin"
+    cfg_file = model_dir / "config.json"
+    if not (
+        bin_file.is_file()
+        and bin_file.stat().st_size > 0
+        and cfg_file.is_file()
+        and cfg_file.stat().st_size > 0
+    ):
+        return False
+    return any(
+        (model_dir / tok).is_file() and (model_dir / tok).stat().st_size > 0
+        for tok in _WHISPER_TOKENS
+    )
+
+
+def _local_whisper_ready(size: str) -> bool:
+    local_dir = Path(size)
+    if local_dir.exists():
+        return _has_complete_whisper_files(local_dir)
+    repo_name = (
+        f"models--{size.replace('/', '--')}"
+        if "/" in size
+        else f"models--Systran--faster-whisper-{size}"
+    )
+    repo_dir = _hf_hub_cache_dir() / repo_name
+    if not repo_dir.is_dir():
+        return False
+    snapshots_dir = repo_dir / "snapshots"
+    refs_main = repo_dir / "refs" / "main"
+    if refs_main.is_file():
+        try:
+            rev = refs_main.read_text(encoding="utf-8").strip()
+            if rev and _has_complete_whisper_files(snapshots_dir / rev):
+                return True
+        except OSError:
+            pass
+    if snapshots_dir.is_dir():
+        for snap in snapshots_dir.iterdir():
+            if _has_complete_whisper_files(snap):
+                return True
+    return False
+
+
 def transcribe_local(
     audio_path: Path,
     model_size: str = "auto",
@@ -160,14 +220,18 @@ def transcribe_local(
             f"[watch-skill] local whisper: model={size} device={device} ({compute})…",
             file=sys.stderr,
         )
-        from contextlib import nullcontext  # noqa: PLC0415
-
         from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
         from watch_skill.policy import Channel, guard_egress  # noqa: PLC0415
 
-        hf_hub = Path.home() / ".cache" / "huggingface" / "hub"
-        local_model_dir = Path(size)
-        is_cached = local_model_dir.is_dir() or (hf_hub / f"models--Systran--faster-whisper-{size}").is_dir()
+        is_cached = _local_whisper_ready(size)
+        try:
+            sig = inspect.signature(WhisperModel)
+            supports_local_only = "local_files_only" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            supports_local_only = False
+
         if not is_cached:
             guard_egress(Channel.SOURCE)
         est_whisper_bytes = 0 if is_cached else _WHISPER_MODEL_BYTES.get(size, 150 * 1024 * 1024)
@@ -177,7 +241,22 @@ def transcribe_local(
             else nullcontext()
         )
         with res_ctx:
-            model = WhisperModel(size, device=device, compute_type=compute)
+            if supports_local_only and is_cached:
+                model = WhisperModel(
+                    size, device=device, compute_type=compute, local_files_only=True
+                )
+            elif supports_local_only:
+                try:
+                    model = WhisperModel(
+                        size, device=device, compute_type=compute, local_files_only=True
+                    )
+                except Exception:
+                    guard_egress(Channel.SOURCE)
+                    model = WhisperModel(
+                        size, device=device, compute_type=compute, local_files_only=False
+                    )
+            else:
+                model = WhisperModel(size, device=device, compute_type=compute)
         raw_segments, _info = model.transcribe(
             str(audio_path),
             language=language,

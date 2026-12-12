@@ -468,6 +468,8 @@ def check_local_vision(fix: bool = True) -> CheckResult:
     )
 
     base = get_settings().ollama_base_url
+    from watch_skill.errors import PolicyError
+
     if _ollama_binary() is None:
         return CheckResult(
             "local-vision", "ok",
@@ -475,7 +477,11 @@ def check_local_vision(fix: bool = True) -> CheckResult:
             "or `watch-skill setup-vision --provider ollama` to add it)",
         )
     forget_liveness(base)
-    if ollama_alive(base):
+    try:
+        alive_now = ollama_alive(base)
+    except PolicyError as exc:
+        return CheckResult("local-vision", "warn", f"skipped ({exc.code}): {exc}")
+    if alive_now:
         return CheckResult("local-vision", "ok", f"ollama answering at {base}")
     if not fix:
         return CheckResult(

@@ -235,6 +235,9 @@ def configure_gemini(
 # --- Ollama ----------------------------------------------------------------
 
 def _ollama_get(base_url: str, route: str, timeout: float = 3.0) -> dict | None:
+    from watch_skill.policy import guard_provider_url  # noqa: PLC0415
+
+    guard_provider_url(base_url, provider="ollama")
     url = base_url.rstrip("/") + route
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310

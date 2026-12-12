@@ -13,6 +13,9 @@ rendered-ground-truth benchmark on real images — see docs/DECISIONS.md.
 from __future__ import annotations
 
 import gc
+import hashlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from watch_skill.config import get_settings
@@ -98,6 +101,75 @@ def _get_engine(lang: str = "default"):
         return engine
 
 
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _ocr_assets_ready(models_dir: Path, params: dict[str, object]) -> bool:
+    """True iff every ONNX file needed for this script config is present, non-empty, and SHA256-valid."""
+    from rapidocr.inference_engine.base import FileInfo, InferSession
+    from rapidocr.main import DEFAULT_CFG_PATH, ParseParams
+
+    cfg = ParseParams.load(DEFAULT_CFG_PATH)
+    cfg = ParseParams.update_batch(cfg, params)
+    for enabled, sub in (
+        (bool(cfg.Global.use_det), cfg.Det),
+        (bool(cfg.Global.use_cls), cfg.Cls),
+        (bool(cfg.Global.use_rec), cfg.Rec),
+    ):
+        if not enabled:
+            continue
+        explicit_path = getattr(sub, "model_path", None)
+        if explicit_path is not None:
+            ep = Path(explicit_path)
+            if not (ep.is_file() and ep.stat().st_size > 0):
+                return False
+            continue
+        info = InferSession.get_model_url(
+            FileInfo(
+                engine_type=sub.engine_type,
+                ocr_version=sub.ocr_version,
+                task_type=sub.task_type,
+                lang_type=sub.lang_type,
+                model_type=sub.model_type,
+            )
+        )
+        expected_path = models_dir / Path(info["model_dir"]).name
+        if not (expected_path.is_file() and expected_path.stat().st_size > 0):
+            return False
+        expected_sha = info.get("SHA256")
+        if expected_sha and _file_sha256(expected_path) != str(expected_sha):
+            return False
+    return True
+
+
+@contextmanager
+def _offline_rapidocr_download_guard() -> Iterator[None]:
+    from rapidocr.utils.download_file import DownloadFile
+
+    from watch_skill.policy import Channel, get_policy, guard_egress
+
+    if get_policy().check(Channel.SOURCE).allowed:
+        yield
+        return
+    orig = DownloadFile._make_http_request
+
+    @classmethod
+    def _blocked_http_request(cls, url: str, logger):  # noqa: ARG001
+        guard_egress(Channel.SOURCE)
+        raise AssertionError(f"blocked RapidOCR download offline: {url}")
+
+    DownloadFile._make_http_request = _blocked_http_request
+    try:
+        yield
+    finally:
+        DownloadFile._make_http_request = orig
+
+
 def _build_engine(lang: str):
     try:
         from rapidocr import RapidOCR  # noqa: PLC0415
@@ -120,14 +192,17 @@ def _build_engine(lang: str):
         from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
         from watch_skill.policy import Channel, guard_egress  # noqa: PLC0415
 
-        has_cached = models_dir.is_dir() and any(models_dir.rglob("*.onnx"))
+        has_cached = _ocr_assets_ready(models_dir, params)
         if not has_cached:
             guard_egress(Channel.SOURCE)
         est_ocr_bytes = 0 if has_cached else 25 * 1024 * 1024
-        with reserve_storage(
-            estimated_bytes=est_ocr_bytes,
-            purpose="ocr_model_download",
-            tracked_paths=[models_dir],
+        with (
+            reserve_storage(
+                estimated_bytes=est_ocr_bytes,
+                purpose="ocr_model_download",
+                tracked_paths=[models_dir],
+            ),
+            _offline_rapidocr_download_guard(),
         ):
             _engines[lang] = RapidOCR(params=params)
     except WatchSkillError:

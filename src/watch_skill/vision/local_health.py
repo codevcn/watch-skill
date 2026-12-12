@@ -32,6 +32,9 @@ _RESTART_WAIT_SECONDS = 25.0
 
 def ollama_alive(base_url: str, timeout: float = 3.0) -> bool:
     """One cheap liveness probe, positive results cached briefly."""
+    from watch_skill.policy import guard_provider_url  # noqa: PLC0415
+
+    guard_provider_url(base_url, provider="ollama")
     now = time.monotonic()
     if _alive_until.get(base_url, 0.0) > now:
         return True

@@ -22,10 +22,12 @@ provider client and go around it.
 """
 from __future__ import annotations
 
+import ipaddress
 import threading
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
@@ -157,7 +159,7 @@ class ExecutionPolicy(BaseModel):
 
     def check(self, channel: Channel, *, provider: str | None = None) -> Decision:
         """Whether this channel may be used, and why not when it may not."""
-        local = provider in _LOCAL_PROVIDERS
+        local = is_local_provider(provider)
         if self.offline and not (channel is Channel.LOCAL_MODEL or local):
             return Decision(False, channel, "offline mode is on", provider)
 
@@ -214,8 +216,32 @@ class ExecutionPolicy(BaseModel):
 _LOCAL_PROVIDERS = frozenset({"ollama"})
 
 
-def is_local_provider(provider: str | None) -> bool:
-    return provider in _LOCAL_PROVIDERS
+def is_loopback_url(url: str) -> bool:
+    """True only for HTTP(S) URLs targeting the local loopback interface."""
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def is_local_provider(provider: str | None, *, base_url: str | None = None) -> bool:
+    if provider not in _LOCAL_PROVIDERS:
+        return False
+    if provider == "ollama":
+        if base_url is None:
+            from watch_skill.config import get_settings
+
+            base_url = get_settings().ollama_base_url
+        return is_loopback_url(base_url)
+    return True
 
 
 # --- resolution from settings ----------------------------------------------
@@ -295,6 +321,15 @@ def guard_egress(channel: Channel, *, provider: str | None = None) -> Decision:
     decision = get_policy().check(channel, provider=provider)
     decision.raise_if_denied()
     return decision
+
+
+def guard_provider_url(url: str, *, provider: str = "ollama") -> Decision:
+    """Enforce loopback vs remote network egress before probing a model endpoint URL."""
+    if is_loopback_url(url):
+        return guard_egress(Channel.LOCAL_MODEL, provider=provider)
+    # Non-loopback host leaves the machine regardless of whether provider is 'ollama'.
+    guard_egress(Channel.CLOUD_MODEL, provider=None)
+    return guard_egress(Channel.CLOUD_MODEL, provider=provider)
 
 
 # --- run-scoped cost ledger -------------------------------------------------

@@ -547,3 +547,122 @@ def test_r3_offline_answer_skips_cloud_verify_automatically_unless_explicit(
         answer_question(vid, "What error did the server return?", verify=True, use_cache=False)
     assert err.value.code == "policy.cloud_model_denied"
     assert attempts_are_empty(no_network)
+
+
+def test_r3_strict_offline_model_caches_and_remote_ollama_url_denial(
+    tmp_path: Path, every_key_set: None, no_network: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3-A04: Partial/wrong-script/corrupt model caches and remote Ollama URLs must fail closed offline."""
+    import socket
+    import types
+
+    import requests
+
+    from watch_skill.health import vision_setup
+    from watch_skill.perceive import ocr
+    from watch_skill.transcribe import local as local_tr
+    from watch_skill.vision import local_health
+    from watch_skill.vision.client import VisionClient
+
+    def deny_socket(*args, **kwargs):
+        no_network.append(f"socket:{args}")
+        raise AssertionError("raw socket attempted offline")
+
+    def deny_requests(*args, **kwargs):
+        no_network.append(f"requests:{args}")
+        raise AssertionError("requests outbound HTTP attempted offline")
+
+    monkeypatch.setattr(socket, "create_connection", deny_socket)
+    monkeypatch.setattr(socket.socket, "connect", deny_socket)
+    monkeypatch.setattr(requests, "get", deny_requests)
+    monkeypatch.setattr(requests.Session, "request", deny_requests)
+
+    data_dir = tmp_path / "r3_offline_models"
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("WATCHSKILL_OFFLINE", "1")
+    monkeypatch.setenv("WATCHSKILL_WHISPER_DEVICE", "cpu")
+    reset_settings()
+
+    # 1. Partial HuggingFace Whisper cache directory must NOT skip guard_egress or hit HF network.
+    fake_home = tmp_path / "hf_home"
+    partial_repo = fake_home / ".cache" / "huggingface" / "hub" / "models--Systran--faster-whisper-tiny" / "snapshots" / "abc"
+    partial_repo.mkdir(parents=True)
+    (partial_repo / "config.json").write_text("{}", encoding="utf-8")  # missing model.bin!
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setenv("HF_HUB_CACHE", str(fake_home / ".cache" / "huggingface" / "hub"))
+
+    audio_stub = tmp_path / "a.wav"
+    audio_stub.write_bytes(b"RIFF")
+    with pytest.raises(PolicyError) as wh_partial_err:
+        local_tr.transcribe_local(audio_stub, model_size="tiny")
+    assert wh_partial_err.value.code == "policy.source_acquisition_denied"
+
+    partial_local_dir = tmp_path / "partial_whisper_dir"
+    partial_local_dir.mkdir()
+    with pytest.raises(PolicyError) as wh_dir_err:
+        local_tr.transcribe_local(audio_stub, model_size=str(partial_local_dir))
+    assert wh_dir_err.value.code == "policy.source_acquisition_denied"
+
+    # 2. Cached default ONNX does NOT satisfy script-specific OCR ("arabic") offline.
+    ocr_dir = data_dir / "models" / "ocr"
+    ocr_dir.mkdir(parents=True)
+    for fn in (
+        "ch_PP-OCRv5_det_mobile.onnx",
+        "PP-OCRv6_det_small.onnx",
+        "PP-OCRv6_rec_small.onnx",
+        "ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+    ):
+        (ocr_dir / fn).write_bytes(b"corrupt_or_wrong_script_stub")
+
+    monkeypatch.setattr(ocr, "_engines", {})
+    with pytest.raises(PolicyError) as ocr_script_err:
+        ocr._build_engine("arabic")
+    assert ocr_script_err.value.code == "policy.source_acquisition_denied"
+
+    # 3. Corrupt/wrong-hash default ONNX assets must also refuse offline rather than calling DownloadFile HTTP.
+    monkeypatch.setattr(ocr, "_engines", {})
+    with pytest.raises(PolicyError) as ocr_corrupt_err:
+        ocr._build_engine("default")
+    assert ocr_corrupt_err.value.code == "policy.source_acquisition_denied"
+
+    # 4. Non-loopback WATCHSKILL_OLLAMA_BASE_URL must be blocked offline (never treated as local).
+    remote_url = "https://remote-ollama.example:11434"
+    monkeypatch.setenv("WATCHSKILL_OLLAMA_BASE_URL", remote_url)
+    reset_settings()
+    local_health.forget_liveness()
+
+    with pytest.raises(PolicyError) as lh_err:
+        local_health.ollama_alive(remote_url)
+    assert lh_err.value.code.startswith("policy.")
+
+    with pytest.raises(PolicyError) as setup_err:
+        vision_setup._ollama_get(remote_url, "/api/tags")
+    assert setup_err.value.code.startswith("policy.")
+
+    with pytest.raises(PolicyError) as client_err:
+        VisionClient(provider="ollama", model="moondream").generate("describe")
+    assert client_err.value.code.startswith("policy.")
+
+    # Loopback Ollama URL remains explicitly allowed in offline mode.
+    monkeypatch.setenv("WATCHSKILL_OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+    reset_settings()
+    VisionClient(provider="ollama", model="moondream")._guard_policy([])
+
+    # Complete local Whisper snapshot uses local_files_only=True and never touches network offline.
+    (partial_repo / "model.bin").write_bytes(b"weights")
+    (partial_repo / "tokenizer.json").write_text("{}", encoding="utf-8")
+    recorded_local_flags: list[bool] = []
+
+    class _CachedWhisper:
+        def __init__(self, size_or_path, device="cpu", compute_type="int8", local_files_only=False):
+            recorded_local_flags.append(bool(local_files_only))
+
+        def transcribe(self, *_a, **_kw):
+            return [], None
+
+    monkeypatch.setitem(__import__("sys").modules, "faster_whisper", types.SimpleNamespace(WhisperModel=_CachedWhisper))
+    tr_ok = local_tr.transcribe_local(audio_stub, model_size="tiny")
+    assert tr_ok.segments == []
+    assert recorded_local_flags == [True]
+
+    assert attempts_are_empty(no_network)
