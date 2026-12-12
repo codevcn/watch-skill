@@ -52,7 +52,13 @@ def recover_frame_swap_journals(
     *,
     dry_run: bool = False,
 ) -> dict[str, int]:
-    """Replay or roll back interrupted frame-directory swaps against index.db commit tokens."""
+    """Replay or roll back interrupted frame-directory swaps against index.db commit tokens.
+
+    Skips any journal whose per-video mutation lock is held or whose external
+    writer PID is still alive so concurrent readers/maintenance never corrupt a
+    live writer between directory swap and SQLite commit.
+    """
+    from watch_skill.health.storage import _pid_is_alive, try_video_mutation_lock  # noqa: PLC0415
     from watch_skill.index.db import get_meta  # noqa: PLC0415
 
     jdir = _swap_journals_dir()
@@ -62,48 +68,61 @@ def recover_frame_swap_journals(
     journals = sorted(jdir.glob(pattern))
     if not journals:
         return {"committed": 0, "rolled_back": 0, "pending": 0}
-    if dry_run:
-        return {"committed": 0, "rolled_back": 0, "pending": len(journals)}
 
     committed = 0
     rolled_back = 0
+    pending = 0
     conn = connect()
     try:
         for jpath in journals:
-            try:
-                entry = json.loads(jpath.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                jpath.unlink(missing_ok=True)
-                continue
-            vid = str(entry.get("video_id") or jpath.stem)
-            tx_id = str(entry.get("tx_id") or "")
-            dest = Path(str(entry["dest"]))
-            staging = Path(str(entry["staging"])) if entry.get("staging") else None
-            previous = Path(str(entry["previous"])) if entry.get("previous") else None
-            had_dest_before = bool(entry.get("had_dest_before"))
+            vid_hint = jpath.stem
+            with try_video_mutation_lock(vid_hint) as got_lock:
+                if not got_lock or not jpath.is_file():
+                    continue
+                try:
+                    entry = json.loads(jpath.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    if not dry_run:
+                        jpath.unlink(missing_ok=True)
+                    else:
+                        pending += 1
+                    continue
+                vid = str(entry.get("video_id") or vid_hint)
+                writer_pid = int(entry.get("pid") or 0)
+                if writer_pid > 0 and writer_pid != os.getpid() and _pid_is_alive(writer_pid):
+                    # External writer process is still alive without our thread lock handle -> skip.
+                    continue
+                if dry_run:
+                    pending += 1
+                    continue
+                tx_id = str(entry.get("tx_id") or "")
+                dest = Path(str(entry["dest"]))
+                staging = Path(str(entry["staging"])) if entry.get("staging") else None
+                previous = Path(str(entry["previous"])) if entry.get("previous") else None
+                had_dest_before = bool(entry.get("had_dest_before"))
 
-            committed_tx = get_meta(conn, f"frame_commit:{vid}")
-            if tx_id and committed_tx == tx_id:
-                if previous is not None and previous.exists():
-                    shutil.rmtree(previous, ignore_errors=True)
-                if staging is not None and staging.exists():
-                    shutil.rmtree(staging, ignore_errors=True)
-                jpath.unlink(missing_ok=True)
-                committed += 1
-            else:
-                if previous is not None and previous.exists():
-                    if dest.exists():
+                committed_tx = get_meta(conn, f"frame_commit:{vid}")
+                if tx_id and committed_tx == tx_id:
+                    if previous is not None and previous.exists():
+                        shutil.rmtree(previous, ignore_errors=True)
+                    if staging is not None and staging.exists():
+                        shutil.rmtree(staging, ignore_errors=True)
+                    jpath.unlink(missing_ok=True)
+                    committed += 1
+                else:
+                    if previous is not None and previous.exists():
+                        if dest.exists():
+                            shutil.rmtree(dest, ignore_errors=True)
+                        os.replace(previous, dest)
+                    elif not had_dest_before and dest.exists():
                         shutil.rmtree(dest, ignore_errors=True)
-                    os.replace(previous, dest)
-                elif not had_dest_before and dest.exists():
-                    shutil.rmtree(dest, ignore_errors=True)
-                if staging is not None and staging.exists():
-                    shutil.rmtree(staging, ignore_errors=True)
-                jpath.unlink(missing_ok=True)
-                rolled_back += 1
+                    if staging is not None and staging.exists():
+                        shutil.rmtree(staging, ignore_errors=True)
+                    jpath.unlink(missing_ok=True)
+                    rolled_back += 1
     finally:
         conn.close()
-    return {"committed": committed, "rolled_back": rolled_back, "pending": 0}
+    return {"committed": committed, "rolled_back": rolled_back, "pending": pending}
 
 
 def _maybe_recover_pending_swaps() -> None:
@@ -155,6 +174,7 @@ def _persist_frames(
             journal_path,
             {
                 "video_id": video_id,
+                "pid": os.getpid(),
                 "tx_id": swap_tx,
                 "dest": str(dest),
                 "staging": str(staging),
@@ -445,6 +465,17 @@ def index_watch_result(result: WatchResult, describe_scenes: bool = True) -> str
     """Persist everything a watch pass learned; returns the video_id."""
     from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
 
+    def _index_db_disk_bytes() -> int:
+        idx_p = get_settings().index_path
+        total = 0
+        for p in (idx_p, idx_p.with_name(idx_p.name + "-wal"), idx_p.with_name(idx_p.name + "-shm")):
+            try:
+                if p.is_file():
+                    total += p.stat().st_size
+            except OSError:
+                pass
+        return total
+
     est_frame_bytes = 0
     emb_items = len(result.transcript.segments)
     text_bytes = sum(len(s.text.encode("utf-8")) for s in result.transcript.segments)
@@ -460,17 +491,22 @@ def index_watch_result(result: WatchResult, describe_scenes: bool = True) -> str
                     est_frame_bytes += frame.path.stat().st_size
             except OSError:
                 pass
-    est_db_wal_bytes = max(8192, text_bytes * 4 + emb_items * 1600 + n_frames * 2048)
+    est_db_wal_bytes = max(8192, text_bytes * 6 + emb_items * 2400 + n_frames * 3072)
     protected = [result.acquisition.source]
     if result.acquisition.revision is not None:
         protected.append(result.acquisition.revision.revision_id)
 
+    pre_db_bytes = _index_db_disk_bytes()
     with reserve_storage(
         estimated_bytes=est_frame_bytes + est_db_wal_bytes,
         purpose="index_commit",
         protected_refs=protected,
-    ):
-        recover_frame_swap_journals()
+    ) as idx_lease:
+        from watch_skill.health.storage import (  # noqa: PLC0415
+            artifact_read_lease,
+            protect_active_read_leases,
+            video_mutation_lock,
+        )
         from watch_skill.index.db import set_meta  # noqa: PLC0415
 
         conn = connect()
@@ -481,25 +517,36 @@ def index_watch_result(result: WatchResult, describe_scenes: bool = True) -> str
                     conn.execute("SELECT 1 FROM videos WHERE id = ?", (video_id,)).fetchone()
                     is not None
                 )
-            swap_tx = uuid.uuid4().hex
-            frames_dir, displaced = _persist_frames(result, video_id, tx_id=swap_tx)
-            try:
-                with conn:
-                    _insert_video(conn, result, video_id, frames_dir)
-                    items = _insert_derived(conn, result, video_id)
-                    _index_texts(conn, video_id, items)
-                    set_meta(conn, f"frame_commit:{video_id}", swap_tx)
-            except BaseException:
-                # The rows rolled back, so the frames must too. Without this the
-                # database keeps the previous scene rows while their frame files
-                # have already been replaced, and a committed frame_path resolves
-                # to nothing.
-                _rollback_frames(frames_dir, displaced, video_id=video_id)
-                raise
-            _commit_frames(displaced, video_id=video_id)
-            if describe_scenes:
-                with conn:
-                    _maybe_describe_scenes(conn, video_id)
+            protect_active_read_leases(video_id, result.acquisition.source)
+            with (
+                video_mutation_lock(video_id, timeout=30.0),
+                artifact_read_lease([*protected, video_id], purpose="index_swap_commit"),
+            ):
+                recover_frame_swap_journals(video_id=video_id)
+                swap_tx = uuid.uuid4().hex
+                frames_dir, displaced = _persist_frames(result, video_id, tx_id=swap_tx)
+                try:
+                    with conn:
+                        _insert_video(conn, result, video_id, frames_dir)
+                        items = _insert_derived(conn, result, video_id)
+                        _index_texts(conn, video_id, items)
+                        actual_db_delta = max(0, _index_db_disk_bytes() - pre_db_bytes)
+                        unflushed_est = max(0, est_db_wal_bytes - actual_db_delta)
+                        # Enforce post-write frame/DB headroom inside transaction before committing rows.
+                        idx_lease.renew(estimated_bytes=unflushed_est, tracked_override=False)
+                        set_meta(conn, f"frame_commit:{video_id}", swap_tx)
+                except BaseException:
+                    # The rows rolled back, so the frames must too. Without this the
+                    # database keeps the previous scene rows while their frame files
+                    # have already been replaced, and a committed frame_path resolves
+                    # to nothing.
+                    _rollback_frames(frames_dir, displaced, video_id=video_id)
+                    raise
+                _commit_frames(displaced, video_id=video_id)
+                if describe_scenes:
+                    with conn:
+                        _maybe_describe_scenes(conn, video_id)
+                    idx_lease.renew(estimated_bytes=0, tracked_override=False)
         finally:
             conn.close()
         _distill_notes_safely(video_id)
@@ -554,13 +601,19 @@ def augment_video(video_id: str, perception: Any) -> int:
                 est_bytes += frame.path.stat().st_size
         except OSError:
             pass
-    est_db_wal_bytes = max(4096, text_bytes * 4 + emb_items * 1600 + len(perception.frames) * 2048)
+    est_db_wal_bytes = max(4096, text_bytes * 6 + emb_items * 2400 + len(perception.frames) * 3072)
 
+    idx_p = get_settings().index_path
+    pre_db_bytes = sum(
+        p.stat().st_size
+        for p in (idx_p, idx_p.with_name(idx_p.name + "-wal"), idx_p.with_name(idx_p.name + "-shm"))
+        if p.is_file()
+    )
     with reserve_storage(
         estimated_bytes=est_bytes + est_db_wal_bytes,
         purpose="augment_video",
         protected_refs=[video_id],
-    ):
+    ) as aug_lease:
         conn = connect()
         try:
             with conn:
@@ -589,6 +642,13 @@ def augment_video(video_id: str, perception: Any) -> int:
                 _index_texts(conn, video_id, to_embed)
                 if not perception.frames:
                     bump_index_generation(conn, video_id)
+                post_db_bytes = sum(
+                    p.stat().st_size
+                    for p in (idx_p, idx_p.with_name(idx_p.name + "-wal"), idx_p.with_name(idx_p.name + "-shm"))
+                    if p.is_file()
+                )
+                unflushed_est = max(0, est_db_wal_bytes - max(0, post_db_bytes - pre_db_bytes))
+                aug_lease.renew(estimated_bytes=unflushed_est, tracked_override=False)
                 return len(to_embed)
         finally:
             conn.close()
@@ -633,8 +693,7 @@ def _lookup_row(conn: sqlite3.Connection, video_id_or_source: str) -> dict[str, 
 
 
 def get_video(video_id_or_source: str) -> dict[str, Any] | None:
-    """Look up a video row by id or by original source string."""
-    _maybe_recover_pending_swaps()
+    """Look up a video row by id or by original source string (pure read path)."""
     conn = connect()
     try:
         return _lookup_row(conn, video_id_or_source)
@@ -754,48 +813,76 @@ def forget_video(video_id_or_source: str) -> dict[str, Any]:
     """Delete one video from the index: rows (segments/scenes/ocr/embeddings/
     cached answers via FK cascade, FTS manually) plus its frames directory.
 
-    Returns the forgotten video row; raises a structured error when unknown.
+    Returns the forgotten video row; raises a structured error when unknown or in use.
     """
-    from watch_skill.errors import IndexError_  # noqa: PLC0415
+    from watch_skill.acquire.cache import cache_key  # noqa: PLC0415
+    from watch_skill.errors import IndexError_, WatchSkillError  # noqa: PLC0415
     from watch_skill.health.storage import (  # noqa: PLC0415
+        active_job_guards,
         atomic_delete_dir,
         is_symlink_or_junction,
         storage_lock,
+        video_mutation_lock,
     )
 
-    video = get_video(video_id_or_source)
-    if video is None:
-        raise IndexError_(
-            f"video not indexed: {video_id_or_source}",
-            code="index.video_not_found",
-            fix="list_videos()/`watch-skill list` shows what can be forgotten",
-        )
     with storage_lock():
-        conn = connect()
-        try:
-            with conn:
-                conn.execute("DELETE FROM fts WHERE video_id = ?", (video["id"],))
-                conn.execute("DELETE FROM videos WHERE id = ?", (video["id"],))
-        finally:
-            conn.close()
-        data_root = get_settings().data_dir.resolve()
-        frames_dir = data_root / "frames" / video["id"]
-        if frames_dir.exists() and not is_symlink_or_junction(frames_dir):
-            atomic_delete_dir(frames_dir)
-        extra_dir_raw = video.get("frames_dir")
-        if extra_dir_raw:
-            extra_dir = Path(str(extra_dir_raw))
+        video = get_video(video_id_or_source)
+        if video is None:
+            raise IndexError_(
+                f"video not indexed: {video_id_or_source}",
+                code="index.video_not_found",
+                fix="list_videos()/`watch-skill list` shows what can be forgotten",
+            )
+        protected_refs, protected_keys, guards_ok = active_job_guards()
+        if not guards_ok:
+            raise WatchSkillError(
+                f"refusing to forget {video['id']}: active job/lease state unreadable",
+                code="storage.busy",
+                fix="retry forget_video once active jobs or read leases finish",
+                details={"video_id": video["id"]},
+            )
+        refs_to_check = [video["id"], str(video.get("source") or "")]
+        if video.get("revision_id"):
+            refs_to_check.append(str(video["revision_id"]))
+        if video.get("frames_dir"):
+            refs_to_check.append(Path(str(video["frames_dir"])).name)
+        for ref in refs_to_check:
+            if not ref:
+                continue
+            if ref in protected_refs or cache_key(ref) in protected_keys:
+                raise WatchSkillError(
+                    f"cannot forget {video['id']}: protected by an active read/write lease or job",
+                    code="storage.in_use",
+                    fix="wait for active watch/ask/moment operations on this video to complete and retry",
+                    details={"video_id": video["id"], "protected_ref": ref},
+                )
+        with video_mutation_lock(video["id"], timeout=10.0):
+            conn = connect()
             try:
-                resolved = extra_dir.resolve()
-                if (
-                    resolved != frames_dir.resolve()
-                    and resolved.is_relative_to(data_root)
-                    and resolved.exists()
-                    and not is_symlink_or_junction(extra_dir)
-                ):
-                    atomic_delete_dir(extra_dir)
-            except OSError:
-                pass
+                with conn:
+                    conn.execute("DELETE FROM fts WHERE video_id = ?", (video["id"],))
+                    conn.execute("DELETE FROM videos WHERE id = ?", (video["id"],))
+            finally:
+                conn.close()
+            (_swap_journals_dir() / f"{video['id']}.json").unlink(missing_ok=True)
+            data_root = get_settings().data_dir.resolve()
+            frames_dir = data_root / "frames" / video["id"]
+            if frames_dir.exists() and not is_symlink_or_junction(frames_dir):
+                atomic_delete_dir(frames_dir)
+            extra_dir_raw = video.get("frames_dir")
+            if extra_dir_raw:
+                extra_dir = Path(str(extra_dir_raw))
+                try:
+                    resolved = extra_dir.resolve()
+                    if (
+                        resolved != frames_dir.resolve()
+                        and resolved.is_relative_to(data_root)
+                        and resolved.exists()
+                        and not is_symlink_or_junction(extra_dir)
+                    ):
+                        atomic_delete_dir(extra_dir)
+                except OSError:
+                    pass
     return video
 
 

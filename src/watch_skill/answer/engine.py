@@ -257,7 +257,10 @@ def answer_question(
     deadline-shortened ask reports ``deadline_stopped`` and still has to
     clear the same confidence floor, so it abstains where it would have
     abstained anyway rather than answering on thinner evidence."""
-    from watch_skill.health.storage import artifact_read_lease  # noqa: PLC0415
+    from watch_skill.health.storage import (  # noqa: PLC0415
+        artifact_read_lease,
+        protect_active_read_leases,
+    )
     from watch_skill.index.store import require_current  # noqa: PLC0415
 
     # Stamped before any work, including the first embedding call — that
@@ -279,11 +282,14 @@ def answer_question(
     from contextlib import ExitStack  # noqa: PLC0415
 
     read_refs = [video["id"]]
+    if video.get("source"):
+        read_refs.append(str(video["source"]))
     if video.get("frames_dir"):
         read_refs.append(Path(str(video["frames_dir"])).name)
 
     with ExitStack() as _read_stack:
         _read_stack.enter_context(artifact_read_lease(read_refs, purpose="ask_video"))
+        protect_active_read_leases(*read_refs)
         return _answer_question_body(
             video=video,
             question=question,

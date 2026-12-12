@@ -253,12 +253,17 @@ def _download_once(
     lease: Any = None,
 ) -> dict[str, Any]:
     """One yt-dlp download attempt. Raises AcquisitionError with captured stderr."""
-    from watch_skill.health.storage import current_download_budget  # noqa: PLC0415
+    from watch_skill.health.storage import (  # noqa: PLC0415
+        current_download_budget,
+        safe_dir_bytes,
+    )
 
     ctx_max, ctx_lease = current_download_budget()
     max_bytes = max_bytes if max_bytes is not None else ctx_max
     lease = lease if lease is not None else ctx_lease
     out_dir.mkdir(parents=True, exist_ok=True)
+    if lease is not None and max_bytes is not None:
+        max_bytes = lease.reserve_budget_up_to(max_bytes, minimum_bytes=1)
 
     def attempt(selector: str):
         args = [
@@ -293,17 +298,25 @@ def _download_once(
         and video.is_file()
         and video.stat().st_size > max_bytes
     ):
+        vsize = video.stat().st_size
         video.unlink(missing_ok=True)
         raise WatchSkillError(
-            f"downloaded media ({video.stat().st_size if video.exists() else 'oversized'}) "
+            f"downloaded media ({vsize} B) "
             f"exceeded remaining storage quota ({max_bytes} B)",
             code="storage.quota_exceeded",
             fix="run `watch-skill clean --all` or raise WATCHSKILL_DATA_MAX_BYTES",
-            details={"url": url, "max_bytes": max_bytes},
+            details={"url": url, "size": vsize, "max_bytes": max_bytes},
         )
     # yt-dlp may exit non-zero on a subtitle 429 even when the media landed;
     # "media file present" is the success test (reference-proven behavior).
     if video is None:
+        for child in list(out_dir.iterdir()):
+            if child.name == "entry.json":
+                continue
+            if child.is_file():
+                child.unlink(missing_ok=True)
+        if lease is not None:
+            lease.renew(planned_total_bytes=safe_dir_bytes(out_dir))
         if max_bytes is not None and (
             "file is larger than max-filesize" in (result.stderr or "").lower()
             or "max-filesize" in (result.stderr or "").lower()

@@ -204,27 +204,43 @@ def watch(
     # Only what the caller typed. A recording that carries its own interaction
     # moments is read by the engine, so every surface behaves the same way and
     # this one stays the wrapper it is supposed to be.
+    from watch_skill.health.storage import artifact_read_lease
+    from watch_skill.surfaces.cli.envelope import (
+        OutputEnvelope,
+        clean_frame_paths,
+        emit_json,
+    )
+
     try:
         start_seconds, end_seconds, cues = parse_watch_times(start, end, timestamps)
-        result = watch_and_index(
-            source,
-            start_seconds=start_seconds,
-            end_seconds=end_seconds,
-            max_frames=max_frames,
-            frame_width=resolution,
-            cue_timestamps=cues,
-            transcript_only=transcript_only,
-            run_ocr=False if no_ocr else None,
-            allow_local_whisper=False if no_whisper else None,
-            allow_cloud_stt=True if cloud_stt else None,
-            whisper_model=whisper_model,
-            diarize=True if diarize else None,
-            word_timestamps=word_timestamps,
-            duration_cap=duration,
-            out_dir=Path(out_dir) if out_dir else None,
-            use_cache=not no_cache,
-            index=index,
-        )
+        with artifact_read_lease([source], purpose="cli_watch_frames"):
+            result = watch_and_index(
+                source,
+                start_seconds=start_seconds,
+                end_seconds=end_seconds,
+                max_frames=max_frames,
+                frame_width=resolution,
+                cue_timestamps=cues,
+                transcript_only=transcript_only,
+                run_ocr=False if no_ocr else None,
+                allow_local_whisper=False if no_whisper else None,
+                allow_cloud_stt=True if cloud_stt else None,
+                whisper_model=whisper_model,
+                diarize=True if diarize else None,
+                word_timestamps=word_timestamps,
+                duration_cap=duration,
+                out_dir=Path(out_dir) if out_dir else None,
+                use_cache=not no_cache,
+                index=index,
+            )
+            video_id = result.video_id
+            frame_paths = (
+                clean_frame_paths(
+                    [f.path for f in (result.perception.frames if result.perception else [])]
+                )
+                if json_output
+                else []
+            )
     except WatchSkillError as exc:
         if json_output:
             from watch_skill.surfaces.cli.envelope import emit_json_error
@@ -241,23 +257,10 @@ def watch(
         print(json.dumps(exc.to_dict(), indent=2))
         raise typer.Exit(code=1) from None
 
-    video_id = result.video_id
     if video_id is not None and not json_output:
         print(f"> **Indexed:** video_id `{video_id}` — follow up with `watch-skill ask {video_id} ...`\n")
 
     if json_output:
-        from watch_skill.health.storage import artifact_read_lease
-        from watch_skill.surfaces.cli.envelope import (
-            OutputEnvelope,
-            clean_frame_paths,
-            emit_json,
-        )
-
-        read_refs = [video_id] if video_id else [source]
-        with artifact_read_lease(read_refs, purpose="cli_watch_frames"):
-            frame_paths = clean_frame_paths(
-                [f.path for f in (result.perception.frames if result.perception else [])]
-            )
         evidence = []
         if result.transcript and result.transcript.segments:
             for seg in result.transcript.segments[:20]:
@@ -363,16 +366,24 @@ def ask(
     """Ask an already-indexed video a question (self-healing answer engine)."""
     from watch_skill.answer import answer_question
     from watch_skill.errors import WatchSkillError
+    from watch_skill.health.storage import artifact_read_lease
     from watch_skill.perceive.budget import validate_max_frames
+    from watch_skill.surfaces.cli.envelope import (
+        OutputEnvelope,
+        clean_frame_paths,
+        emit_json,
+    )
 
     try:
         valid_cap = validate_max_frames(max_frames)
-        answer = answer_question(
-            video, question,
-            include_frames=True if frames else None,
-            verify=False if no_verify else None,
-            use_cache=not no_cache,
-        )
+        with artifact_read_lease([video], purpose="cli_ask_frames"):
+            answer = answer_question(
+                video, question,
+                include_frames=True if frames else None,
+                verify=False if no_verify else None,
+                use_cache=not no_cache,
+            )
+            frame_paths = clean_frame_paths(answer.frames[:valid_cap]) if json_output else []
     except WatchSkillError as exc:
         if json_output:
             from watch_skill.surfaces.cli.envelope import emit_json_error
@@ -390,15 +401,6 @@ def ask(
         raise typer.Exit(code=1) from None
 
     if json_output:
-        from watch_skill.health.storage import artifact_read_lease
-        from watch_skill.surfaces.cli.envelope import (
-            OutputEnvelope,
-            clean_frame_paths,
-            emit_json,
-        )
-
-        with artifact_read_lease([video], purpose="cli_ask_frames"):
-            frame_paths = clean_frame_paths(answer.frames[:valid_cap])
         evidence = []
         if hasattr(answer, "evidence") and answer.evidence:
             for ev in answer.evidence:
@@ -455,6 +457,7 @@ def moment_cmd(
 ) -> None:
     """Dense frames + transcript + OCR around one moment."""
     from watch_skill.errors import WatchSkillError
+    from watch_skill.health.storage import artifact_read_lease
     from watch_skill.index import get_moment as moment
     from watch_skill.perceive.budget import format_time, parse_moment_args, validate_max_frames
     from watch_skill.surfaces.cli.envelope import (
@@ -467,7 +470,9 @@ def moment_cmd(
     try:
         valid_cap = validate_max_frames(max_frames)
         ts, valid_window = parse_moment_args(timestamp, window)
-        ctx = moment(video, ts, window=valid_window, max_frames=valid_cap)
+        with artifact_read_lease([video], purpose="cli_moment_frames"):
+            ctx = moment(video, ts, window=valid_window, max_frames=valid_cap)
+            frame_paths = clean_frame_paths([f["frame_path"] for f in ctx.frames if "frame_path" in f])
     except WatchSkillError as exc:
         if json_output:
             emit_json_error(
@@ -482,11 +487,6 @@ def moment_cmd(
         _console.print(f"[red]error:[/red] {_plain(exc)}")
         print(json.dumps(exc.to_dict(), indent=2))
         raise typer.Exit(code=1) from None
-
-    from watch_skill.health.storage import artifact_read_lease
-
-    with artifact_read_lease([ctx.video_id], purpose="cli_moment_frames"):
-        frame_paths = clean_frame_paths([f["frame_path"] for f in ctx.frames if "frame_path" in f])
 
     if json_output:
         evidence = []

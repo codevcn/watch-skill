@@ -127,7 +127,24 @@ def watch(
             fix="retry watch_video if cancellation was unintentional",
         )
 
-    work_dir = Path(out_dir).resolve() if out_dir else Path(tempfile.mkdtemp(prefix="watch-skill-"))
+    if out_dir:
+        work_dir = Path(out_dir).resolve()
+    else:
+        from watch_skill.config import get_settings as _get_settings  # noqa: PLC0415
+        from watch_skill.errors import WatchSkillError  # noqa: PLC0415
+        from watch_skill.health.storage import validate_managed_path  # noqa: PLC0415
+
+        _data_root = _get_settings().data_dir
+        _tmp_root = _data_root / "tmp"
+        _ok, _reason = validate_managed_path(_data_root, _tmp_root)
+        if not _ok:
+            raise WatchSkillError(
+                _reason,
+                code="storage.quota_exceeded",
+                fix="configure WATCHSKILL_DATA_DIR to a non-symlink/non-junction directory",
+            )
+        _tmp_root.mkdir(parents=True, exist_ok=True)
+        work_dir = Path(tempfile.mkdtemp(prefix="watch-skill-", dir=_tmp_root)).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
 
     def progress(phase: str, fraction: float) -> None:
@@ -168,20 +185,39 @@ def watch(
 
     progress("extracting frames (scenes, dedup, OCR)", 0.35)
     from watch_skill.config import get_settings  # noqa: PLC0415
-    from watch_skill.health.storage import reserve_storage, safe_dir_bytes  # noqa: PLC0415
+    from watch_skill.health.storage import (  # noqa: PLC0415
+        reserve_storage,
+        safe_dir_bytes,
+        storage_lease_scope,
+    )
 
     settings = get_settings()
+    data_root = settings.data_dir.resolve()
+    work_inside_data = work_dir.is_relative_to(data_root)
     frame_est_cnt = max(1, min(int(max_frames or settings.frame_cap), int(settings.frame_cap)))
     frame_est_bytes = 0 if transcript_only else frame_est_cnt * 32768
     audio_est_bytes = int(min(max(0.0, metadata.duration_seconds), 3600.0) * 16000) if metadata.has_audio else 0
     est_watch_bytes = max(1024, frame_est_bytes + audio_est_bytes)
 
-    with reserve_storage(
-        estimated_bytes=est_watch_bytes,
-        purpose="watch",
-        protected_refs=[source, work_dir.name],
-        tracked_paths=[work_dir],
-    ) as watch_lease:
+    def _reconcile_watch_quota(reserve_future_bytes: int = 0) -> None:
+        used_work = safe_dir_bytes(work_dir)
+        if work_inside_data:
+            watch_lease.renew(planned_total_bytes=used_work + reserve_future_bytes)
+        else:
+            watch_lease.renew(
+                estimated_bytes=used_work + reserve_future_bytes,
+                tracked_override=False,
+            )
+
+    with (
+        reserve_storage(
+            estimated_bytes=est_watch_bytes,
+            purpose="watch",
+            protected_refs=[source, work_dir.name],
+            tracked_paths=[work_dir],
+        ) as watch_lease,
+        storage_lease_scope(watch_lease),
+    ):
         try:
             perception: PerceptionResult | None = None
             if not transcript_only and acq.video_path is not None:
@@ -210,8 +246,8 @@ def watch(
                     code="perceive.cancelled",
                     fix="retry watch_video if cancellation was unintentional",
                 )
-            if audio_est_bytes > 0:
-                watch_lease.renew(planned_total_bytes=safe_dir_bytes(work_dir) + audio_est_bytes)
+            # Always reconcile actual perception writes (including silent videos with audio_est_bytes == 0).
+            _reconcile_watch_quota(audio_est_bytes)
             progress("transcribing (captions -> local whisper)", 0.7)
             transcript = get_transcript(
                 acq.video_path,
@@ -228,11 +264,13 @@ def watch(
             if start_seconds is not None or end_seconds is not None:
                 transcript = transcript.filter_range(start_seconds, end_seconds)
 
+            _reconcile_watch_quota(0)
             do_diarize = settings.diarization_enabled if diarize is None else diarize
             if do_diarize and transcript and acq.video_path is not None:
                 from watch_skill.transcribe.diarize import diarize_transcript
 
                 transcript = diarize_transcript(transcript, acq.video_path, work_dir)
+                _reconcile_watch_quota(0)
         except BaseException:
             if out_dir is None:
                 import shutil  # noqa: PLC0415

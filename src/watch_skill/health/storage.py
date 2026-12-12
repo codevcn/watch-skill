@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -44,6 +45,53 @@ _PROCESS_LOCK_DEPTH = threading.local()
 _DOWNLOAD_BUDGET_CTX: ContextVar[tuple[int | None, Any]] = ContextVar(
     "watch_skill_download_budget", default=(None, None)
 )
+_ACTIVE_STORAGE_LEASE: ContextVar[Any] = ContextVar(
+    "watch_skill_active_storage_lease", default=None
+)
+_ACTIVE_READ_LEASES: ContextVar[tuple[Any, ...]] = ContextVar(
+    "watch_skill_active_read_leases", default=()
+)
+
+
+def protect_active_read_leases(*refs: str | None) -> None:
+    """Extend all open context read leases with newly resolved IDs/refs cleanly."""
+    clean_refs = [r for r in refs if isinstance(r, str) and r.strip()]
+    if not clean_refs:
+        return
+    for lease in _ACTIVE_READ_LEASES.get():
+        try:
+            lease.protect(*clean_refs)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+@contextmanager
+def storage_lease_scope(lease: Any) -> Iterator[None]:
+    """Bind the active outer storage reservation for nested phase reconciliations."""
+    token = _ACTIVE_STORAGE_LEASE.set(lease)
+    try:
+        yield
+    finally:
+        _ACTIVE_STORAGE_LEASE.reset(token)
+
+
+def active_storage_lease() -> Any:
+    return _ACTIVE_STORAGE_LEASE.get()
+
+
+def rollback_new_children(root: Path, before_names: set[str]) -> None:
+    """Remove only files or directories newly created inside ``root`` on quota failure."""
+    if not root.is_dir() or is_symlink_or_junction(root):
+        return
+    for child in list(root.iterdir()):
+        if child.name in before_names:
+            continue
+        if is_symlink_or_junction(child):
+            continue
+        if child.is_dir():
+            atomic_delete_dir(child, managed_root=root)
+        else:
+            child.unlink(missing_ok=True)
 
 
 @contextmanager
@@ -480,11 +528,15 @@ def _release_file_lock(fd: int) -> None:
 
 
 @contextmanager
-def storage_lock(timeout: float = 30.0) -> Iterator[None]:
-    """Cross-process + thread-reentrant lock protecting quota & cleanup mutations."""
-    settings = get_settings()
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = (settings.data_dir / ".storage.lock").resolve()
+def _named_file_lock(
+    lock_path: Path,
+    *,
+    timeout: float = 30.0,
+    wait: bool = True,
+) -> Iterator[bool]:
+    """Cross-process + thread-reentrant lock on ``lock_path``. Yields acquisition status."""
+    lock_path = lock_path.resolve()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
 
     depth_map = getattr(_PROCESS_LOCK_DEPTH, "depths", None)
     if depth_map is None:
@@ -494,7 +546,7 @@ def storage_lock(timeout: float = 30.0) -> Iterator[None]:
     if depth_map.get(lock_path, 0) > 0:
         depth_map[lock_path] += 1
         try:
-            yield
+            yield True
         finally:
             depth_map[lock_path] -= 1
         return
@@ -502,32 +554,77 @@ def storage_lock(timeout: float = 30.0) -> Iterator[None]:
     with _THREAD_LOCK_GUARD:
         tlock = _THREAD_LOCKS.setdefault(lock_path, threading.RLock())
 
-    with tlock:
+    acquired_tlock = tlock.acquire(blocking=True if wait else False)
+    if not acquired_tlock:
+        yield False
+        return
+    try:
         fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        locked = False
         try:
-            # Ensure at least 1 byte exists for msvcrt byte-range locking.
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b"\x00")
-            deadline = time.monotonic() + max(0.1, timeout)
-            while not _acquire_file_lock(fd):
-                if time.monotonic() >= deadline:
-                    raise WatchSkillError(
-                        f"timed out waiting for storage lock ({lock_path})",
-                        code="storage.lock_timeout",
-                        fix="wait for concurrent download/clean jobs to finish and retry",
-                    )
-                time.sleep(0.05)
+            if not wait:
+                locked = _acquire_file_lock(fd)
+                if not locked:
+                    yield False
+                    return
+            else:
+                deadline = time.monotonic() + max(0.1, timeout)
+                while not _acquire_file_lock(fd):
+                    if time.monotonic() >= deadline:
+                        raise WatchSkillError(
+                            f"timed out waiting for lock ({lock_path})",
+                            code="storage.lock_timeout",
+                            fix="wait for concurrent operations to finish and retry",
+                        )
+                    time.sleep(0.05)
+                locked = True
             depth_map[lock_path] = 1
             try:
-                yield
+                yield True
             finally:
                 depth_map[lock_path] = 0
-                _release_file_lock(fd)
+                if locked:
+                    _release_file_lock(fd)
         finally:
             try:
                 os.close(fd)
             except OSError:
                 pass
+    finally:
+        tlock.release()
+
+
+@contextmanager
+def storage_lock(timeout: float = 30.0) -> Iterator[None]:
+    """Cross-process + thread-reentrant lock protecting quota & cleanup mutations."""
+    settings = get_settings()
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    with _named_file_lock(settings.data_dir / ".storage.lock", timeout=timeout, wait=True):
+        yield
+
+
+def _video_lock_path(video_id: str, data_dir: Path | None = None) -> Path:
+    root = data_dir or get_settings().data_dir
+    safe_vid = re.sub(r"[^A-Za-z0-9._-]", "_", video_id)
+    return root / ".swap_journals" / f"{safe_vid}.lock"
+
+
+@contextmanager
+def video_mutation_lock(
+    video_id: str, *, timeout: float = 30.0, data_dir: Path | None = None
+) -> Iterator[None]:
+    """Exclusive per-video cross-process lock serializing swap, commit, forget, and recovery."""
+    with _named_file_lock(_video_lock_path(video_id, data_dir), timeout=timeout, wait=True):
+        yield
+
+
+@contextmanager
+def try_video_mutation_lock(
+    video_id: str, *, data_dir: Path | None = None
+) -> Iterator[bool]:
+    """Non-blocking try-acquire for per-video lock; yields False when a live writer owns it."""
+    with _named_file_lock(_video_lock_path(video_id, data_dir), timeout=0.0, wait=False) as ok:
+        yield ok
 
 
 def _leases_dir(data_dir: Path | None = None) -> Path:
@@ -1028,6 +1125,112 @@ class StorageReservation:
             self.inventory = inv
             return new_ceiling
 
+    def reserve_budget_up_to(
+        self, max_bytes: int | None, *, minimum_bytes: int = 1
+    ) -> int | None:
+        """Atomically lock conservative write headroom before launching a writer subprocess.
+
+        Unlike post-write polling against a stale budget snapshot, this reserves the
+        permitted ceiling inside ``tracked_ceiling`` under ``storage_lock()`` prior to
+        process launch so concurrent processes cannot double-spend shared headroom.
+        """
+        if self._released:
+            raise WatchSkillError(
+                f"cannot reserve budget on released storage lease ({self.lease_id})",
+                code="storage.lease_released",
+                fix="acquire a fresh storage reservation before writing more data",
+            )
+        settings = get_settings()
+        min_req = max(0, int(minimum_bytes))
+        with storage_lock():
+            inv = collect_storage_inventory(include_reservations=False)
+            leases, leases_ok, lease_errs = _read_active_leases_checked(
+                Path(inv.data_dir), reap_stale=True
+            )
+            if inv.incomplete or not leases_ok:
+                errs = [*inv.inventory_errors, *lease_errs][:3]
+                raise WatchSkillError(
+                    f"storage inventory incomplete for {self.purpose}: {'; '.join(errs)}",
+                    code="storage.quota_exceeded",
+                    fix="check permissions/leases inside WATCHSKILL_DATA_DIR before continuing writes",
+                    details={"purpose": self.purpose, "inventory": inv.to_dict()},
+                )
+            existing: dict[str, Any] = {}
+            if self._lease_path.is_file():
+                try:
+                    existing = json.loads(self._lease_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise WatchSkillError(
+                        f"failed to read storage lease ({self.lease_id}): {exc}",
+                        code="storage.quota_exceeded",
+                        fix="retry operation with a fresh reservation",
+                    ) from exc
+
+            other_reserved = sum(
+                _effective_lease_reserved(lease)
+                for lease in leases
+                if lease.get("lease_id") != self.lease_id
+            )
+            tracked_on_disk, t_inc, t_errs = _tracked_disk_bytes(self._tracked_paths)
+            if t_inc:
+                raise WatchSkillError(
+                    f"tracked write path unreadable for {self.purpose}: {'; '.join(t_errs[:3])}",
+                    code="storage.quota_exceeded",
+                    fix="check permissions inside WATCHSKILL_DATA_DIR",
+                )
+
+            caps: list[int] = []
+            if settings.data_max_bytes > 0:
+                caps.append(int(settings.data_max_bytes) - (inv.total_bytes + other_reserved))
+            if settings.min_free_bytes > 0:
+                caps.append(int(inv.volume_free_bytes) - int(settings.min_free_bytes) - other_reserved)
+            if not caps and max_bytes is None:
+                return None
+
+            avail = min(caps) if caps else None
+            if avail is not None and avail < min_req:
+                _enforce_headroom(inv, max(1, min_req), other_reserved, self.purpose)
+
+            if max_bytes is not None:
+                req_max = max(0, int(max_bytes))
+                if req_max < tracked_on_disk + min_req:
+                    _enforce_headroom(inv, max(1, req_max - tracked_on_disk), other_reserved, self.purpose)
+                    raise WatchSkillError(
+                        f"insufficient storage budget for {self.purpose} ({req_max} B ceiling vs {tracked_on_disk} B used)",
+                        code="storage.quota_exceeded",
+                        fix="run `watch-skill clean --all` or raise WATCHSKILL_DATA_MAX_BYTES",
+                        details={"purpose": self.purpose, "max_bytes": req_max, "used_bytes": tracked_on_disk},
+                    )
+                target_ceiling = (
+                    min(req_max, tracked_on_disk + avail) if avail is not None else req_max
+                )
+            else:
+                assert avail is not None
+                target_ceiling = tracked_on_disk + avail
+
+            grant_add = max(0, target_ceiling - tracked_on_disk)
+            if grant_add < min_req:
+                _enforce_headroom(inv, max(1, min_req), other_reserved, self.purpose)
+            _enforce_headroom(inv, grant_add, other_reserved, self.purpose)
+            inv.active_reserved_bytes = other_reserved + grant_add
+            now = time.time()
+            existing.update({
+                "lease_id": self.lease_id,
+                "pid": os.getpid(),
+                "purpose": self.purpose,
+                "reserved_bytes": grant_add,
+                "tracked_paths": [str(p) for p in self._tracked_paths],
+                "tracked_ceiling": target_ceiling,
+                "heartbeat": True,
+                "heartbeat_at": now,
+                "expires_at": now + self._ttl_seconds,
+            })
+            _write_lease_atomic(self._lease_path, existing)
+            self.reserved_bytes = grant_add
+            self.tracked_ceiling = target_ceiling
+            self.inventory = inv
+            return target_ceiling
+
     def check_additional_write(self, next_chunk_bytes: int) -> StorageInventory:
         """Verify writing ``next_chunk_bytes`` on top of current committed bytes fits quota."""
         return self.renew(
@@ -1344,7 +1547,16 @@ def run_subprocess_with_storage_budget(
     max_bytes: int | None,
     lease: StorageReservation | None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run an external download process while monitoring output directory growth against quota."""
+    """Run an external process with locked pre-write reservation, live pipe draining, and tree kill."""
+    settings = get_settings()
+    effective_max = max_bytes
+    if lease is not None and (
+        max_bytes is not None or settings.data_max_bytes > 0 or settings.min_free_bytes > 0
+    ):
+        granted = lease.reserve_budget_up_to(max_bytes, minimum_bytes=1)
+        if granted is not None:
+            effective_max = min(effective_max, granted) if effective_max is not None else granted
+
     popen_kwargs: dict[str, Any] = {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
@@ -1360,6 +1572,50 @@ def run_subprocess_with_storage_budget(
     proc = subprocess.Popen(cmd, **popen_kwargs)
     deadline = time.monotonic() + max(1.0, float(timeout))
 
+    # Continuously drain stdout/stderr pipes in daemon threads so large child output never deadlocks.
+    max_capture_chars = 2 * 1024 * 1024
+
+    def _drain_stream(stream: Any, chunks: list[str]) -> None:
+        if stream is None:
+            return
+        kept = 0
+        try:
+            while True:
+                piece = stream.read(8192)
+                if not piece:
+                    break
+                if kept < max_capture_chars:
+                    take = piece[: max_capture_chars - kept]
+                    chunks.append(take)
+                    kept += len(take)
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+    t_out = threading.Thread(
+        target=_drain_stream, args=(proc.stdout, out_chunks), name="ws-sub-stdout", daemon=True
+    )
+    t_err = threading.Thread(
+        target=_drain_stream, args=(proc.stderr, err_chunks), name="ws-sub-stderr", daemon=True
+    )
+    t_out.start()
+    t_err.start()
+
+    def _finish_io() -> tuple[str, str]:
+        try:
+            proc.wait(timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        return "".join(out_chunks), "".join(err_chunks)
+
     def _cleanup_tracked() -> None:
         if tracked_dir is not None and tracked_dir.is_dir():
             for child in list(tracked_dir.iterdir()):
@@ -1369,44 +1625,52 @@ def run_subprocess_with_storage_budget(
                     atomic_delete_dir(child, managed_root=tracked_dir)
                 else:
                     child.unlink(missing_ok=True)
+        if lease is not None and tracked_dir is not None:
+            try:
+                lease.renew(planned_total_bytes=safe_dir_bytes(tracked_dir))
+            except WatchSkillError:
+                pass
 
     try:
         while proc.poll() is None:
             if time.monotonic() >= deadline:
                 _kill_process_tree(proc)
-                out, err = proc.communicate(timeout=5)
+                out, err = _finish_io()
+                _cleanup_tracked()
                 raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
 
             if tracked_dir is not None and tracked_dir.exists():
                 cur_bytes = safe_dir_bytes(tracked_dir)
-                if max_bytes is not None and cur_bytes > max_bytes:
+                if effective_max is not None and cur_bytes > effective_max:
                     _kill_process_tree(proc)
+                    _finish_io()
                     _cleanup_tracked()
                     raise WatchSkillError(
-                        f"subprocess write ({cur_bytes} B) exceeded remaining storage quota ({max_bytes} B)",
+                        f"subprocess write ({cur_bytes} B) exceeded remaining storage quota ({effective_max} B)",
                         code="storage.quota_exceeded",
                         fix="run `watch-skill clean --all` or raise WATCHSKILL_DATA_MAX_BYTES",
-                        details={"tracked_dir": str(tracked_dir), "bytes": cur_bytes, "max_bytes": max_bytes},
+                        details={"tracked_dir": str(tracked_dir), "bytes": cur_bytes, "max_bytes": effective_max},
                     )
                 if lease is not None and cur_bytes > lease.tracked_ceiling:
                     try:
                         lease.reserve_ahead(max(1, cur_bytes - lease.tracked_ceiling))
                     except WatchSkillError:
                         _kill_process_tree(proc)
+                        _finish_io()
                         _cleanup_tracked()
                         raise
-            time.sleep(0.05)
+            time.sleep(0.01)
 
-        stdout, stderr = proc.communicate(timeout=5)
+        stdout, stderr = _finish_io()
         if tracked_dir is not None and tracked_dir.exists():
             cur_bytes = safe_dir_bytes(tracked_dir)
-            if max_bytes is not None and cur_bytes > max_bytes:
+            if effective_max is not None and cur_bytes > effective_max:
                 _cleanup_tracked()
                 raise WatchSkillError(
-                    f"subprocess write ({cur_bytes} B) exceeded remaining storage quota ({max_bytes} B)",
+                    f"subprocess write ({cur_bytes} B) exceeded remaining storage quota ({effective_max} B)",
                     code="storage.quota_exceeded",
                     fix="run `watch-skill clean --all` or raise WATCHSKILL_DATA_MAX_BYTES",
-                    details={"tracked_dir": str(tracked_dir), "bytes": cur_bytes, "max_bytes": max_bytes},
+                    details={"tracked_dir": str(tracked_dir), "bytes": cur_bytes, "max_bytes": effective_max},
                 )
             if lease is not None:
                 try:
@@ -1418,7 +1682,42 @@ def run_subprocess_with_storage_budget(
     except BaseException:
         if proc.poll() is None:
             _kill_process_tree(proc)
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
         raise
+
+
+class ActiveReadLease:
+    """Handle to an open read-protection lease allowing monotonic ref extension."""
+
+    def __init__(self, lease_path: Path, refs: list[str], ttl: float) -> None:
+        self._lease_path = lease_path
+        self._refs = list(dict.fromkeys(r for r in refs if isinstance(r, str) and r.strip()))
+        self._ttl = ttl
+        self._lock = threading.Lock()
+        self._released = False
+
+    def protect(self, *more_refs: str | None) -> None:
+        added = [r for r in more_refs if isinstance(r, str) and r.strip() and r not in self._refs]
+        if not added or self._released:
+            return
+        with self._lock:
+            new_list = list(dict.fromkeys([*self._refs, *(r for r in more_refs if isinstance(r, str) and r.strip())]))
+            if new_list == self._refs or self._released or not self._lease_path.is_file():
+                self._refs = new_list
+                return
+            self._refs = new_list
+            with storage_lock(timeout=10.0):
+                if not self._lease_path.is_file():
+                    return
+                payload = json.loads(self._lease_path.read_text(encoding="utf-8"))
+                merged = list(dict.fromkeys([*(payload.get("protected_refs") or []), *self._refs]))
+                t_now = time.time()
+                payload["protected_refs"] = merged
+                payload["heartbeat"] = True
+                payload["heartbeat_at"] = t_now
+                payload["expires_at"] = t_now + self._ttl
+                _write_lease_atomic(self._lease_path, payload)
 
 
 @contextmanager
@@ -1427,11 +1726,11 @@ def artifact_read_lease(
     *,
     purpose: str = "read",
     ttl_seconds: float = _DEFAULT_LEASE_TTL,
-) -> Iterator[None]:
+) -> Iterator[ActiveReadLease | None]:
     """Hold a fail-closed active-PID protection lease while reading artifacts."""
     refs = [r for r in protected_refs if isinstance(r, str) and r.strip()]
     if not refs:
-        yield
+        yield None
         return
     settings = get_settings()
     ok_root, reason_root = validate_managed_path(settings.data_dir)
@@ -1448,6 +1747,7 @@ def artifact_read_lease(
     stop_ev = threading.Event()
     ttl = max(1.0, float(ttl_seconds))
     now = time.time()
+    handle = ActiveReadLease(lease_path, refs, ttl)
     with storage_lock(timeout=10.0):
         _write_lease_atomic(
             lease_path,
@@ -1456,7 +1756,7 @@ def artifact_read_lease(
                 "pid": os.getpid(),
                 "purpose": purpose,
                 "reserved_bytes": 0,
-                "protected_refs": refs,
+                "protected_refs": handle._refs,
                 "heartbeat": True,
                 "heartbeat_at": now,
                 "created_at": now,
@@ -1484,8 +1784,11 @@ def artifact_read_lease(
 
     hb = threading.Thread(target=_keepalive, daemon=True, name=f"ws-rlease-{lease_id}")
     hb.start()
+    stack_token = _ACTIVE_READ_LEASES.set((*_ACTIVE_READ_LEASES.get(), handle))
     try:
-        yield
+        yield handle
     finally:
+        handle._released = True
+        _ACTIVE_READ_LEASES.reset(stack_token)
         stop_ev.set()
         _unlink_lease_quietly(lease_path)

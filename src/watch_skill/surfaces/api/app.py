@@ -183,6 +183,7 @@ def create_app() -> FastAPI:
     @app.post("/v1/watch", tags=["video"])
     def watch_video(req: WatchRequest) -> dict[str, Any]:
         """Analyze + index any video source; the REST twin of MCP watch_video."""
+        from watch_skill.health.storage import artifact_read_lease
         from watch_skill.report import render_report
         from watch_skill.watch import watch_and_index
 
@@ -190,44 +191,47 @@ def create_app() -> FastAPI:
             start_seconds, end_seconds, cues = parse_watch_times(
                 req.start, req.end, req.timestamps
             )
-            result = watch_and_index(
-                req.source,
-                start_seconds=start_seconds,
-                end_seconds=end_seconds,
-                max_frames=req.budget,
-                frame_width=req.resolution,
-                cue_timestamps=cues,
-                transcript_only=req.transcript_only,
-                allow_cloud_stt=req.cloud_stt,
-            )
-            video_id = result.video_id
+            with artifact_read_lease([req.source], purpose="rest_watch_response"):
+                result = watch_and_index(
+                    req.source,
+                    start_seconds=start_seconds,
+                    end_seconds=end_seconds,
+                    max_frames=req.budget,
+                    frame_width=req.resolution,
+                    cue_timestamps=cues,
+                    transcript_only=req.transcript_only,
+                    allow_cloud_stt=req.cloud_stt,
+                )
+                video_id = result.video_id
+                frames = [str(f.path) for f in (result.perception.frames if result.perception else [])]
+                return {
+                    "video_id": video_id,
+                    "question": req.question,
+                    "report": render_report(result),
+                    "frames": _frame_payload(frames, req.inline_frames, read_refs=[str(video_id or req.source)]),
+                    "transcript_source": result.transcript.source,
+                    "duration_seconds": result.metadata.duration_seconds,
+                }
         except WatchSkillError as exc:
             raise _http_error(exc) from exc
-        frames = [str(f.path) for f in (result.perception.frames if result.perception else [])]
-        return {
-            "video_id": video_id,
-            "question": req.question,
-            "report": render_report(result),
-            "frames": _frame_payload(frames, req.inline_frames, read_refs=[str(video_id or req.source)]),
-            "transcript_source": result.transcript.source,
-            "duration_seconds": result.metadata.duration_seconds,
-        }
 
     @app.post("/v1/ask", tags=["video"])
     def ask_video(req: AskRequest) -> dict[str, Any]:
         """Retrieval-based answer over an already-indexed video."""
+        from watch_skill.health.storage import artifact_read_lease
         from watch_skill.index import ask_video as ask
 
         try:
-            result = ask(req.video, req.question, max_frames=req.max_frames)
+            with artifact_read_lease([req.video], purpose="rest_ask_video"):
+                result = ask(req.video, req.question, max_frames=req.max_frames)
+                result["frames"] = _frame_payload(
+                    [f["frame_path"] for f in result["frames"]],
+                    req.inline_frames,
+                    read_refs=[str(result.get("video", {}).get("id") or req.video)],
+                )
+                return result
         except WatchSkillError as exc:
             raise _http_error(exc) from exc
-        result["frames"] = _frame_payload(
-            [f["frame_path"] for f in result["frames"]],
-            req.inline_frames,
-            read_refs=[str(result.get("video", {}).get("id") or req.video)],
-        )
-        return result
 
     @app.post("/v1/answer", tags=["video"])
     def answer(req: AskRequest) -> dict[str, Any]:
@@ -238,18 +242,20 @@ def create_app() -> FastAPI:
         /v1/ask remains the raw-retrieval endpoint.
         """
         from watch_skill.answer import answer_question
+        from watch_skill.health.storage import artifact_read_lease
 
         try:
-            result = answer_question(req.video, req.question)
+            with artifact_read_lease([req.video], purpose="rest_answer_video"):
+                result = answer_question(req.video, req.question)
+                payload = result.to_dict()
+                payload["frames"] = _frame_payload(
+                    result.frames[: req.max_frames],
+                    min(req.inline_frames, req.max_frames),
+                    read_refs=[req.video],
+                )
+                return payload
         except WatchSkillError as exc:
             raise _http_error(exc) from exc
-        payload = result.to_dict()
-        payload["frames"] = _frame_payload(
-            result.frames[: req.max_frames],
-            min(req.inline_frames, req.max_frames),
-            read_refs=[req.video],
-        )
-        return payload
 
     @app.get("/v1/videos/{video}/freshness", tags=["video"])
     def freshness(video: str) -> dict[str, Any]:
@@ -316,23 +322,25 @@ def create_app() -> FastAPI:
         inline_frames: int = Query(default=0, ge=0, le=12),
     ) -> dict[str, Any]:
         """Dense frames + transcript + OCR around one moment."""
+        from watch_skill.health.storage import artifact_read_lease
         from watch_skill.index import get_moment as moment
 
         try:
             ts, valid_window = parse_moment_args(timestamp, window)
-            ctx = moment(video, ts, window=valid_window, max_frames=max_frames)
+            with artifact_read_lease([video], purpose="rest_moment_frames"):
+                ctx = moment(video, ts, window=valid_window, max_frames=max_frames)
+                return {
+                    "video_id": ctx.video_id,
+                    "timestamp": ctx.timestamp,
+                    "window": ctx.window,
+                    "segments": ctx.segments,
+                    "ocr": ctx.ocr,
+                    "frames": _frame_payload(
+                        [f["frame_path"] for f in ctx.frames], inline_frames, read_refs=[ctx.video_id]
+                    ),
+                }
         except WatchSkillError as exc:
             raise _http_error(exc) from exc
-        return {
-            "video_id": ctx.video_id,
-            "timestamp": ctx.timestamp,
-            "window": ctx.window,
-            "segments": ctx.segments,
-            "ocr": ctx.ocr,
-            "frames": _frame_payload(
-                [f["frame_path"] for f in ctx.frames], inline_frames, read_refs=[ctx.video_id]
-            ),
-        }
 
     @app.get("/v1/search", tags=["video"])
     def search_videos(q: str = Query(min_length=1)) -> list[dict[str, Any]]:

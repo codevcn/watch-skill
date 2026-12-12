@@ -1272,3 +1272,447 @@ def test_r3_coherent_job_snapshot_and_child_crash_frame_swap_journal(
             assert new_f.name in {p.name for p in row_paths}
 
 
+def test_r4_bounded_subprocess_pipe_drain_and_managed_write_reconciliation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """R4-A01 & R4-A02: large stdout/stderr pipes never deadlock; concurrent subprocess
+    downloads reserve before launch; silent watch, audio, DB/WAL, and models reconcile."""
+    from PIL import Image as PILImage
+
+    from watch_skill import watch as watch_mod
+    from watch_skill.acquire import AcquireResult
+    from watch_skill.acquire.sources import SourceKind
+    from watch_skill.index import embeddings as emb_mod
+    from watch_skill.index import store as idx_store
+    from watch_skill.perceive import ocr as ocr_mod
+    from watch_skill.perceive.types import Frame, PerceptionResult, VideoMetadata
+    from watch_skill.transcribe import audio as audio_mod
+    from watch_skill.transcribe.types import Segment, Transcript
+
+    data_dir = tmp_path / "r4_quota_data"
+    data_dir.mkdir()
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("WATCHSKILL_MIN_FREE_BYTES", "0")
+    monkeypatch.setenv("WATCHSKILL_CACHE_MAX_BYTES", "10000000")
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", "10000000")
+    config.reset_settings()
+
+    # 1. R4-A01 Pipe drain: child writing >256 KiB to BOTH stdout and stderr must NOT deadlock.
+    pipe_dir = data_dir / "tmp" / "pipe_drain"
+    pipe_dir.mkdir(parents=True)
+    flood_script = tmp_path / "pipe_flood.py"
+    flood_script.write_text(
+        "import sys\n"
+        "sys.stdout.write(('O' * 2048 + '\\n') * 140)\n"
+        "sys.stdout.flush()\n"
+        "sys.stderr.write(('E' * 2048 + '\\n') * 140)\n"
+        "sys.stderr.flush()\n",
+        encoding="utf-8",
+    )
+    with storage.reserve_storage(
+        estimated_bytes=65536, minimum_bytes=1, purpose="pipe_drain", tracked_paths=[pipe_dir]
+    ) as pipe_lease:
+        proc_res = storage.run_subprocess_with_storage_budget(
+            [sys.executable, str(flood_script)],
+            tracked_dir=pipe_dir,
+            timeout=5.0,
+            max_bytes=65536,
+            lease=pipe_lease,
+        )
+    assert proc_res.returncode == 0
+    assert "OOOO" in proc_res.stdout and "EEEE" in proc_res.stderr
+
+    # 2. R4-A01 Concurrent subprocess writers: 1st locks headroom before launch, 2nd is rejected before spawn.
+    base_used = storage.collect_storage_inventory(include_reservations=False).total_bytes
+    headroom = 100_000
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", str(base_used + headroom))
+    config.reset_settings()
+
+    sub1_dir = data_dir / "cache" / "sub1"
+    sub2_dir = data_dir / "cache" / "sub2"
+    sub1_dir.mkdir(parents=True)
+    sub2_dir.mkdir(parents=True)
+    sub1_started = threading.Event()
+    release_flag = tmp_path / "release_sub1.flag"
+
+    sub1_py = tmp_path / "sub1_slow.py"
+    sub1_py.write_text(
+        "import pathlib, time\n"
+        f"pathlib.Path({str(sub1_dir / 'part1.bin')!r}).write_bytes(b'X' * 60000)\n"
+        "deadline = time.monotonic() + 8.0\n"
+        f"while not pathlib.Path({str(release_flag)!r}).exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.05)\n",
+        encoding="utf-8",
+    )
+    sub2_py = tmp_path / "sub2_never.py"
+    sub2_marker = tmp_path / "sub2_spawned.flag"
+    sub2_py.write_text(
+        "import pathlib\n"
+        f"pathlib.Path({str(sub2_marker)!r}).write_text('ran', encoding='utf-8')\n"
+        f"pathlib.Path({str(sub2_dir / 'part2.bin')!r}).write_bytes(b'Y' * 60000)\n",
+        encoding="utf-8",
+    )
+
+    sub_outcomes: list[str] = []
+
+    def _run_sub1():
+        try:
+            with storage.reserve_storage(
+                estimated_bytes=65536, minimum_bytes=1, purpose="sub1", tracked_paths=[sub1_dir]
+            ) as l1:
+                avail1 = (l1.remaining_budget() or 0) + l1.reserved_bytes
+                # Wait until lease holds full pre-write budget before launching child
+                sub1_started.set()
+                storage.run_subprocess_with_storage_budget(
+                    [sys.executable, str(sub1_py)],
+                    tracked_dir=sub1_dir,
+                    timeout=10.0,
+                    max_bytes=avail1,
+                    lease=l1,
+                )
+            sub_outcomes.append("sub1:ok")
+        except WatchSkillError as exc:
+            sub_outcomes.append(f"sub1:{exc.code}")
+
+    t_sub1 = threading.Thread(target=_run_sub1)
+    t_sub1.start()
+    assert sub1_started.wait(timeout=5.0)
+    # Give sub1 a brief moment to reserve before sub2 enters
+    deadline_poll = time.monotonic() + 3.0
+    while not (sub1_dir / "part1.bin").exists() and time.monotonic() < deadline_poll:
+        time.sleep(0.02)
+
+    with pytest.raises(WatchSkillError) as sub2_err:
+        with storage.reserve_storage(
+            estimated_bytes=65536, minimum_bytes=1, purpose="sub2", tracked_paths=[sub2_dir]
+        ) as l2:
+            avail2 = (l2.remaining_budget() or 0) + l2.reserved_bytes
+            storage.run_subprocess_with_storage_budget(
+                [sys.executable, str(sub2_py)],
+                tracked_dir=sub2_dir,
+                timeout=5.0,
+                max_bytes=avail2,
+                lease=l2,
+            )
+    assert sub2_err.value.code == "storage.quota_exceeded"
+    release_flag.write_text("go", encoding="utf-8")
+    t_sub1.join(timeout=10.0)
+    assert sub_outcomes == ["sub1:ok"]
+    assert not sub2_marker.exists(), "contender subprocess must NOT spawn when headroom is already reserved"
+
+    # 3. R4-A02 Silent video (has_audio=False) watch() reconciles actual frame bytes beyond 32768 estimate.
+    monkeypatch.setattr(storage, "storage_lock", storage.storage_lock)
+    silent_src = tmp_path / "silent_clip.mp4"
+    silent_src.write_bytes(b"MP4STUB")
+    silent_meta = VideoMetadata(duration_seconds=4.0, width=320, height=180, fps=10.0, codec="h264", has_audio=False, size_bytes=7)
+    monkeypatch.setattr(watch_mod, "probe", lambda _p: silent_meta)
+    monkeypatch.setattr(watch_mod, "discover_cues", lambda _p, _d: None)
+    monkeypatch.setattr(watch_mod, "acquire", lambda _s, **_kw: AcquireResult(source=str(silent_src), kind=SourceKind.LOCAL_FILE, video_path=silent_src, acquirer="local"))
+
+    def oversized_perceive(_vp, out_dir: Path, **_kw):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        # Estimate for max_frames=2 is 2*32768 = 65536; write 150000 B (> headroom 80000 B)!
+        big_frame = out_dir / "frame_0000.jpg"
+        big_frame.write_bytes(b"J" * 150_000)
+        return PerceptionResult(
+            source=str(silent_src),
+            metadata=silent_meta,
+            frames=[Frame(index=0, timestamp_seconds=0.5, path=big_frame, scene_id=0, phash="0", reason="scene-start")],
+            scene_count=1, candidate_count=1, deduped_count=0, engine="uniform",
+        )
+
+    monkeypatch.setattr(watch_mod, "perceive", oversized_perceive)
+    cur_used = storage.collect_storage_inventory(include_reservations=False).total_bytes
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", str(cur_used + 80_000))
+    config.reset_settings()
+    with pytest.raises(WatchSkillError) as silent_err:
+        watch_mod.watch(str(silent_src), max_frames=2, run_ocr=False, allow_local_whisper=False)
+    assert silent_err.value.code == "storage.quota_exceeded"
+    tmp_root = data_dir / "tmp"
+    if tmp_root.exists():
+        assert list(tmp_root.glob("watch-skill-*")) == []
+
+    # 4. R4-A02 index_watch_result rolls back DB inserts and restores prior frames when post-insert commit exceeds quota.
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", "10000000")
+    config.reset_settings()
+    monkeypatch.setattr(emb_mod, "embed_texts", lambda texts, **_kw: [[0.1] * 384 for _ in texts])
+    prior_src = tmp_path / "prior_idx.mp4"
+    prior_src.write_bytes(b"PRIOR")
+    prior_frame = tmp_path / "prior_frame.jpg"
+    PILImage.new("RGB", (16, 16), (1, 2, 3)).save(prior_frame)
+    prior_res = watch_mod.WatchResult(
+        acquisition=AcquireResult(source=str(prior_src), kind=SourceKind.LOCAL_FILE, video_path=prior_src, acquirer="local"),
+        metadata=silent_meta,
+        perception=PerceptionResult(
+            source=str(prior_src), metadata=silent_meta,
+            frames=[Frame(index=0, timestamp_seconds=1.0, path=prior_frame, scene_id=0, phash="0", reason="scene")],
+            scene_count=1, candidate_count=1, deduped_count=0, engine="uniform",
+        ),
+        transcript=Transcript(segments=[Segment(start=0.0, end=1.0, text="prior baseline text")], source="captions"),
+        work_dir=tmp_path,
+    )
+    vid_idx = idx_store.index_watch_result(prior_res, describe_scenes=False)
+    # Tight quota leaves room for fixed estimate, yet huge DB payload forces real DB/WAL growth over cap.
+    tight_base = storage.collect_storage_inventory(include_reservations=False).total_bytes
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", str(tight_base + 45_000))
+    config.reset_settings()
+
+    huge_segs = [Segment(start=float(i), end=float(i) + 0.5, text=("tok " * 120) + str(i)) for i in range(40)]
+    new_frame_idx = tmp_path / "new_idx.jpg"
+    PILImage.new("RGB", (16, 16), (250, 10, 10)).save(new_frame_idx)
+    over_res = watch_mod.WatchResult(
+        acquisition=AcquireResult(source=str(prior_src), kind=SourceKind.LOCAL_FILE, video_path=prior_src, acquirer="local"),
+        metadata=silent_meta,
+        perception=PerceptionResult(
+            source=str(prior_src), metadata=silent_meta,
+            frames=[Frame(index=0, timestamp_seconds=1.0, path=new_frame_idx, scene_id=0, phash="0", reason="scene")],
+            scene_count=1, candidate_count=1, deduped_count=0, engine="uniform",
+        ),
+        transcript=Transcript(segments=huge_segs, source="captions"),
+        work_dir=tmp_path,
+    )
+    with pytest.raises(WatchSkillError) as idx_err:
+        idx_store.index_watch_result(over_res, describe_scenes=False)
+    assert idx_err.value.code == "storage.quota_exceeded"
+    row_after = idx_store.get_video(vid_idx)
+    assert row_after is not None and row_after["source"] == str(prior_src)
+    chk_conn = __import__("watch_skill.index.db", fromlist=["connect"]).connect()
+    try:
+        segs_after = chk_conn.execute("SELECT text FROM segments WHERE video_id=?", (vid_idx,)).fetchall()
+        assert [r["text"] for r in segs_after] == ["prior baseline text"]
+        assert (data_dir / "frames" / vid_idx / "prior_frame.jpg").is_file()
+        assert not (data_dir / "frames" / vid_idx / "new_idx.jpg").exists()
+    finally:
+        chk_conn.close()
+
+    # 5. R4-A02 audio_mod.extract_audio under tight quota cleans partial output and blocks oversize audio.
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", str(storage.collect_storage_inventory().total_bytes + 40_000))
+    config.reset_settings()
+    fake_ffmpeg = tmp_path / ("fake-ffmpeg.cmd" if sys.platform == "win32" else "fake-ffmpeg.sh")
+    fake_ff_py = tmp_path / "fake_ff_audio.py"
+    fake_ff_py.write_text(
+        "import sys, pathlib, time\n"
+        "out = pathlib.Path(sys.argv[-1])\n"
+        "out.write_bytes(b'M' * 80000)\n"
+        "time.sleep(2.0)\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        fake_ffmpeg.write_text(f'@echo off\n"{sys.executable}" "{fake_ff_py}" %*\n', encoding="utf-8")
+    else:
+        fake_ffmpeg.write_text(f'#!/bin/sh\n"{sys.executable}" "{fake_ff_py}" "$@"\n', encoding="utf-8")
+        fake_ffmpeg.chmod(0o755)
+    monkeypatch.setattr(audio_mod, "require_binary", lambda _name: fake_ffmpeg)
+    audio_out = data_dir / "tmp" / "aud_over" / "audio.mp3"
+    with storage.reserve_storage(
+        estimated_bytes=16_000, minimum_bytes=1, purpose="watch", tracked_paths=[audio_out.parent]
+    ) as a_lease:
+        with storage.storage_lease_scope(a_lease):
+            with pytest.raises(WatchSkillError) as aud_err:
+                audio_mod.extract_audio(silent_src, audio_out)
+            assert aud_err.value.code == "storage.quota_exceeded"
+    assert not audio_out.exists()
+
+    # 6. R4-A02 OCR model download cleanup when actual downloaded assets exceed post-write headroom.
+    ocr_models_dir = data_dir / "models" / "ocr"
+    ocr_models_dir.mkdir(parents=True, exist_ok=True)
+    # Give enough room for estimated 25 MiB? Instead shrink cap right after initial reserve via fake download size
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", str(storage.collect_storage_inventory().total_bytes + 30_000_000))
+    config.reset_settings()
+
+    class _GreedyRapidOCR:
+        def __init__(self, params=None):
+            d = Path(params["Global.model_root_dir"])
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "greedy_det.onnx").write_bytes(b"O" * 35_000_000)
+
+    import rapidocr as real_rapidocr
+
+    monkeypatch.setattr(real_rapidocr, "RapidOCR", _GreedyRapidOCR)
+    monkeypatch.setattr(ocr_mod, "_engines", {})
+    with pytest.raises(WatchSkillError) as ocr_dl_err:
+        ocr_mod._build_engine("default")
+    assert ocr_dl_err.value.code == "storage.quota_exceeded"
+    assert not (ocr_models_dir / "greedy_det.onnx").exists()
+
+
+def test_r4_live_writer_swap_race_and_forget_lease_protection(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """R4-A03 & R4-A04: Concurrent get_video/doctor/clean cannot roll back a live writer mid-swap;
+    forget_video refuses active read leases/unreadable guards; MCP/REST get_moment hold uninterrupted lease."""
+    from PIL import Image as PILImage
+
+    from watch_skill import watch as watch_mod
+    from watch_skill.acquire import AcquireResult
+    from watch_skill.acquire.sources import SourceKind
+    from watch_skill.index import embeddings as emb_mod
+    from watch_skill.index import store as idx_store
+    from watch_skill.perceive.types import Frame, PerceptionResult, VideoMetadata
+    from watch_skill.transcribe.types import Segment, Transcript
+
+    data_dir = tmp_path / "r4_race_data"
+    data_dir.mkdir()
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("WATCHSKILL_MIN_FREE_BYTES", "0")
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", "0")
+    config.reset_settings()
+    monkeypatch.setattr(emb_mod, "embed_texts", lambda texts, **_kw: [[0.1] * 384 for _ in texts])
+
+    # 1. R4-A03 Live writer mid-swap paused BEFORE SQLite commit while get_video/doctor/clean/index run concurrently.
+    src_live = tmp_path / "live_swap.mp4"
+    src_live.write_bytes(b"LIVE_BYTES")
+    other_src = tmp_path / "other_vid.mp4"
+    other_src.write_bytes(b"OTHER_BYTES")
+    meta = VideoMetadata(duration_seconds=4.0, width=64, height=64, fps=10.0, codec="h264", has_audio=False, size_bytes=10)
+
+    old_f = tmp_path / "old_live.jpg"
+    PILImage.new("RGB", (32, 32), (10, 20, 30)).save(old_f)
+    res_old = watch_mod.WatchResult(
+        acquisition=AcquireResult(source=str(src_live), kind=SourceKind.LOCAL_FILE, video_path=src_live, acquirer="local"),
+        metadata=meta,
+        perception=PerceptionResult(
+            source=str(src_live), metadata=meta,
+            frames=[Frame(index=0, timestamp_seconds=1.0, path=old_f, scene_id=0, phash="0", reason="old")],
+            scene_count=1, candidate_count=1, deduped_count=0, engine="uniform",
+        ),
+        transcript=Transcript(segments=[Segment(start=0.0, end=1.0, text="old live transcript")], source="captions"),
+        work_dir=tmp_path,
+    )
+    vid_live = idx_store.index_watch_result(res_old, describe_scenes=False)
+
+    new_f = tmp_path / "new_live.jpg"
+    PILImage.new("RGB", (32, 32), (200, 10, 10)).save(new_f)
+    res_new = watch_mod.WatchResult(
+        acquisition=AcquireResult(source=str(src_live), kind=SourceKind.LOCAL_FILE, video_path=src_live, acquirer="local"),
+        metadata=meta,
+        perception=PerceptionResult(
+            source=str(src_live), metadata=meta,
+            frames=[Frame(index=0, timestamp_seconds=1.0, path=new_f, scene_id=0, phash="1", reason="new")],
+            scene_count=1, candidate_count=1, deduped_count=0, engine="uniform",
+        ),
+        transcript=Transcript(segments=[Segment(start=0.0, end=1.0, text="new live transcript")], source="captions"),
+        work_dir=tmp_path,
+    )
+    other_f = tmp_path / "other.jpg"
+    PILImage.new("RGB", (16, 16), (0, 250, 0)).save(other_f)
+    res_other = watch_mod.WatchResult(
+        acquisition=AcquireResult(source=str(other_src), kind=SourceKind.LOCAL_FILE, video_path=other_src, acquirer="local"),
+        metadata=meta,
+        perception=PerceptionResult(
+            source=str(other_src), metadata=meta,
+            frames=[Frame(index=0, timestamp_seconds=1.0, path=other_f, scene_id=0, phash="2", reason="other")],
+            scene_count=1, candidate_count=1, deduped_count=0, engine="uniform",
+        ),
+        transcript=Transcript(segments=[Segment(start=0.0, end=1.0, text="other transcript")], source="captions"),
+        work_dir=tmp_path,
+    )
+
+    swapped_paused = threading.Event()
+    allow_commit = threading.Event()
+    writer_errors: list[BaseException] = []
+    orig_insert_video = idx_store._insert_video
+
+    def pausing_insert_video(conn, result, vid, frames_dir):
+        if vid == vid_live:
+            swapped_paused.set()
+            assert allow_commit.wait(timeout=10.0), "timed out waiting to resume live writer"
+        return orig_insert_video(conn, result, vid, frames_dir)
+
+    monkeypatch.setattr(idx_store, "_insert_video", pausing_insert_video)
+
+    def _run_live_writer():
+        try:
+            idx_store.index_watch_result(res_new, describe_scenes=False)
+        except BaseException as exc:
+            writer_errors.append(exc)
+
+    wt = threading.Thread(target=_run_live_writer)
+    wt.start()
+    assert swapped_paused.wait(timeout=5.0)
+
+    # Concurrent readers/maintenance/other-video index MUST NOT roll back paused writer!
+    got_during_swap = idx_store.get_video(vid_live)
+    assert got_during_swap is not None
+    doc_check = doctor.check_index_integrity(fix=True)
+    assert doc_check.status in {"ok", "warn"}
+    clean_rep = clean.clean_orphan_frames(dry_run=False)
+    assert clean_rep is not None
+    vid_other = idx_store.index_watch_result(res_other, describe_scenes=False)
+    assert vid_other != vid_live
+
+    allow_commit.set()
+    wt.join(timeout=10.0)
+    assert writer_errors == []
+
+    # Committed DB and on-disk frames must consistently contain new_live.jpg (zero dangling refs!).
+    conn = __import__("watch_skill.index.db", fromlist=["connect"]).connect()
+    try:
+        rows = conn.execute("SELECT frame_path FROM scenes WHERE video_id = ?", (vid_live,)).fetchall()
+        segs = conn.execute("SELECT text FROM segments WHERE video_id = ?", (vid_live,)).fetchall()
+    finally:
+        conn.close()
+    assert [Path(r["frame_path"]).name for r in rows] == ["new_live.jpg"]
+    assert all(Path(r["frame_path"]).is_file() for r in rows), f"dangling frame after concurrent ops: {rows}"
+    assert [s["text"] for s in segs] == ["new live transcript"]
+
+    # 2. R4-A04 forget_video refuses while an active read lease holds the video.
+    with storage.artifact_read_lease([vid_live], purpose="active_reader_test"):
+        with pytest.raises(WatchSkillError) as in_use_err:
+            idx_store.forget_video(vid_live)
+        assert in_use_err.value.code == "storage.in_use"
+    assert idx_store.get_video(vid_live) is not None
+    assert (data_dir / "frames" / vid_live / "new_live.jpg").is_file()
+
+    # 3. R4-A04 forget_video fails closed when active_job_guards returns guards_readable=False.
+    orig_guards = storage.active_job_guards
+    monkeypatch.setattr(storage, "active_job_guards", lambda: (set(), set(), False))
+    with pytest.raises(WatchSkillError) as busy_err:
+        idx_store.forget_video(vid_live)
+    assert busy_err.value.code == "storage.busy"
+    assert idx_store.get_video(vid_live) is not None
+    monkeypatch.setattr(storage, "active_job_guards", orig_guards)
+
+    # 4. R4-A04 Uninterrupted protection in MCP & REST get_moment between core return and image buffering.
+    gap_attempts_mcp: list[str] = []
+    orig_frame_images = mcp_server._frame_images
+
+    def forget_at_mcp_handoff(frame_paths, cap=None):
+        try:
+            idx_store.forget_video(vid_live)
+            gap_attempts_mcp.append("deleted")
+        except WatchSkillError as exc:
+            gap_attempts_mcp.append(exc.code)
+        return orig_frame_images(frame_paths, cap=cap)
+
+    monkeypatch.setattr(mcp_server, "_frame_images", forget_at_mcp_handoff)
+    mcp_res = mcp_server.get_moment(vid_live, "1")
+    assert gap_attempts_mcp == ["storage.in_use"], f"handoff gap exposed in MCP get_moment: {gap_attempts_mcp}"
+    assert any(hasattr(item, "to_image_content") for item in mcp_res)
+
+    gap_attempts_rest: list[str] = []
+    orig_frame_payload = __import__("watch_skill.surfaces.api.app", fromlist=["_frame_payload"])._frame_payload
+    import watch_skill.surfaces.api.app as api_app_mod
+
+    def forget_at_rest_handoff(frame_paths, inline, *, read_refs=()):
+        try:
+            idx_store.forget_video(vid_live)
+            gap_attempts_rest.append("deleted")
+        except WatchSkillError as exc:
+            gap_attempts_rest.append(exc.code)
+        return orig_frame_payload(frame_paths, inline, read_refs=read_refs)
+
+    monkeypatch.setattr(api_app_mod, "_frame_payload", forget_at_rest_handoff)
+    rest_client = TestClient(create_app())
+    rest_resp = rest_client.get(f"/v1/videos/{vid_live}/moment", params={"timestamp": "1", "inline_frames": 1})
+    assert rest_resp.status_code == 200
+    assert gap_attempts_rest == ["storage.in_use"], f"handoff gap exposed in REST get_moment: {gap_attempts_rest}"
+    assert rest_resp.json()["frames"][0].get("base64")
+
+    # Once all leases are released cleanly, forget_video succeeds.
+    forgotten = idx_store.forget_video(vid_live)
+    assert forgotten["id"] == vid_live
+    assert idx_store.get_video(vid_live) is None
+    assert not (data_dir / "frames" / vid_live).exists()
+
+

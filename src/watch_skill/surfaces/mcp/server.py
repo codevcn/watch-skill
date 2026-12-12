@@ -99,6 +99,7 @@ def _run_watch(
     cues: list[float] | None = None,
     transcript_only: bool = False,
     cloud_stt: bool | None = None,
+    outer_lease: Any = None,
 ) -> tuple[str, Any]:
     """The synchronous watch+index pipeline shared by all four surfaces."""
     from watch_skill.watch import watch_and_index
@@ -115,6 +116,8 @@ def _run_watch(
         on_progress=progress_cb,
     )
     assert result.video_id is not None
+    if outer_lease is not None:
+        outer_lease.protect(result.video_id, source)
     return result.video_id, result
 
 
@@ -213,31 +216,35 @@ async def watch_video(
             "restart, and cancel_job stops it."
         ]
 
-    job = jobs.start_job(
-        "watch",
-        lambda progress: _run_watch(
-            source,
-            start_seconds,
-            end_seconds,
-            budget,
-            progress,
-            resolution=resolution,
-            cues=cues,
-            transcript_only=transcript_only,
-            cloud_stt=cloud_stt,
-        ),
-    )
-    while job.status == "running":
-        if ctx is not None:
-            try:
-                await ctx.report_progress(job.progress, total=1.0, message=job.phase)
-            except Exception:
-                pass  # client may not support progress notifications
-        await anyio.sleep(1.5)
-    if job.status == "failed":
-        return [json.dumps(job.error, ensure_ascii=False, indent=2)]
-    video_id, result = job.result
-    return _watch_response(video_id, result, question)
+    from watch_skill.health.storage import artifact_read_lease
+
+    with artifact_read_lease([source], purpose="mcp_watch_pipeline") as outer_watch_lease:
+        job = jobs.start_job(
+            "watch",
+            lambda progress: _run_watch(
+                source,
+                start_seconds,
+                end_seconds,
+                budget,
+                progress,
+                resolution=resolution,
+                cues=cues,
+                transcript_only=transcript_only,
+                cloud_stt=cloud_stt,
+                outer_lease=outer_watch_lease,
+            ),
+        )
+        while job.status == "running":
+            if ctx is not None:
+                try:
+                    await ctx.report_progress(job.progress, total=1.0, message=job.phase)
+                except Exception:
+                    pass  # client may not support progress notifications
+            await anyio.sleep(1.5)
+        if job.status == "failed":
+            return [json.dumps(job.error, ensure_ascii=False, indent=2)]
+        video_id, result = job.result
+        return _watch_response(video_id, result, question)
 
 
 @mcp.tool
@@ -309,40 +316,39 @@ def ask_video(
     the engine could not verify and you should look yourself. Accepts a
     video_id or the original source URL/path. Works across sessions."""
     from watch_skill.answer import answer_question
+    from watch_skill.health.storage import artifact_read_lease
     from watch_skill.perceive.budget import validate_max_frames
 
     try:
         valid_cap = validate_max_frames(max_frames)
-        answer = answer_question(
-            video, question, include_frames=include_frames, verify=verify
-        )
+        with artifact_read_lease([video], purpose="mcp_ask_video"):
+            answer = answer_question(
+                video, question, include_frames=include_frames, verify=verify
+            )
+            meta = [f"confidence: {answer.confidence:.2f}", f"verified: {str(answer.verified).lower()}"]
+            if answer.cached:
+                meta.append("cached: true")
+            if answer.escalations_used:
+                meta.append(f"escalations_used: {', '.join(answer.escalations_used)}")
+            if answer.budget_stopped:
+                meta.append("stopped at the per-question token budget")
+            if answer.deadline_stopped:
+                meta.append(
+                    "stopped at the per-question time budget — rerun with a larger "
+                    "WATCHSKILL_ANSWER_DEADLINE_SECONDS if you want the full ladder"
+                )
+            lines = [
+                answer.text,
+                "",
+                f"({' | '.join(meta)})",
+                f"~{answer.tokens_saved_estimate} tokens saved vs raw-frame injection",
+            ]
+            if answer.frames:
+                lines.insert(-1, "Evidence frames attached (look for yourself).")
+                return ["\n".join(lines), *_frame_images(answer.frames, cap=valid_cap)]
+            return ["\n".join(lines)]
     except WatchSkillError as exc:
         return [_error_payload(exc)]
-    meta = [f"confidence: {answer.confidence:.2f}", f"verified: {str(answer.verified).lower()}"]
-    if answer.cached:
-        meta.append("cached: true")
-    if answer.escalations_used:
-        meta.append(f"escalations_used: {', '.join(answer.escalations_used)}")
-    if answer.budget_stopped:
-        meta.append("stopped at the per-question token budget")
-    if answer.deadline_stopped:
-        meta.append(
-            "stopped at the per-question time budget — rerun with a larger "
-            "WATCHSKILL_ANSWER_DEADLINE_SECONDS if you want the full ladder"
-        )
-    lines = [
-        answer.text,
-        "",
-        f"({' | '.join(meta)})",
-        f"~{answer.tokens_saved_estimate} tokens saved vs raw-frame injection",
-    ]
-    if answer.frames:
-        from watch_skill.health.storage import artifact_read_lease
-
-        lines.insert(-1, "Evidence frames attached (look for yourself).")
-        with artifact_read_lease([video], purpose="mcp_ask_frames"):
-            return ["\n".join(lines), *_frame_images(answer.frames, cap=valid_cap)]
-    return ["\n".join(lines)]
 
 
 @mcp.tool
@@ -408,31 +414,30 @@ def get_moment(
     within `window` seconds (0.5-120.0) around `timestamp` (SS, MM:SS, or
     HH:MM:SS), capped at `max_frames` (1-12). For a broad question about the
     whole video, use ask_video instead."""
+    from watch_skill.health.storage import artifact_read_lease
     from watch_skill.index import get_moment as moment
     from watch_skill.perceive.budget import validate_max_frames
 
     try:
         valid_cap = validate_max_frames(max_frames)
         ts, valid_window = parse_moment_args(timestamp, window)
-        ctx = moment(video, ts, window=valid_window, max_frames=valid_cap)
+        with artifact_read_lease([video], purpose="mcp_moment_frames"):
+            ctx = moment(video, ts, window=valid_window, max_frames=valid_cap)
+            lines = [f"# Moment {format_time(ctx.timestamp)} ±{ctx.window / 2:.0f}s of {ctx.video_id}", ""]
+            if ctx.segments:
+                lines.append("Transcript:")
+                lines += [f"- [{format_time(s['start'])}] {s['text']}" for s in ctx.segments]
+            if ctx.ocr:
+                lines.append("On-screen text (OCR):")
+                lines += [f"- [{format_time(o['timestamp'])}] {o['text']}" for o in ctx.ocr]
+            lines.append("Frames:")
+            lines += [f"- t={format_time(f['timestamp'])}: `{f['frame_path']}`" for f in ctx.frames]
+            return [
+                "\n".join(lines),
+                *_frame_images([f["frame_path"] for f in ctx.frames], cap=valid_cap),
+            ]
     except WatchSkillError as exc:
         return [_error_payload(exc)]
-    lines = [f"# Moment {format_time(ctx.timestamp)} ±{ctx.window / 2:.0f}s of {ctx.video_id}", ""]
-    if ctx.segments:
-        lines.append("Transcript:")
-        lines += [f"- [{format_time(s['start'])}] {s['text']}" for s in ctx.segments]
-    if ctx.ocr:
-        lines.append("On-screen text (OCR):")
-        lines += [f"- [{format_time(o['timestamp'])}] {o['text']}" for o in ctx.ocr]
-    from watch_skill.health.storage import artifact_read_lease
-
-    lines.append("Frames:")
-    lines += [f"- t={format_time(f['timestamp'])}: `{f['frame_path']}`" for f in ctx.frames]
-    with artifact_read_lease([ctx.video_id], purpose="mcp_moment_frames"):
-        return [
-            "\n".join(lines),
-            *_frame_images([f["frame_path"] for f in ctx.frames], cap=valid_cap),
-        ]
 
 
 @mcp.tool

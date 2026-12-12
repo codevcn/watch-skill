@@ -103,23 +103,35 @@ def _get_model(name: str):
                 except Exception:
                     if local_only:
                         raise
-                    from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
+                    from watch_skill.health.storage import (  # noqa: PLC0415
+                        reserve_storage,
+                        rollback_new_children,
+                        safe_dir_bytes,
+                    )
                     from watch_skill.policy import Channel, guard_egress  # noqa: PLC0415
 
                     guard_egress(Channel.SOURCE)
                     cache_p = Path(cache_dir)
                     has_cached = cache_p.is_dir() and any(cache_p.rglob("*.onnx"))
                     est_model_bytes = 0 if has_cached else 95 * 1024 * 1024
+                    before_entries = {p.name for p in cache_p.iterdir()} if cache_p.is_dir() else set()
                     with reserve_storage(
                         estimated_bytes=est_model_bytes,
                         purpose="embedding_model_download",
                         tracked_paths=[cache_p],
-                    ):
-                        _models[name] = TextEmbedding(
+                    ) as emb_lease:
+                        loaded_model = TextEmbedding(
                             model_name=name,
                             cache_dir=cache_dir,
                             local_files_only=False,
                         )
+                        if not has_cached:
+                            try:
+                                emb_lease.renew(planned_total_bytes=safe_dir_bytes(cache_p))
+                            except WatchSkillError:
+                                rollback_new_children(cache_p, before_entries)
+                                raise
+                        _models[name] = loaded_model
                 _tracker.touch(name)
                 _locally_cached.add(name)
         except WatchSkillError:

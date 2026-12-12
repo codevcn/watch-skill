@@ -656,6 +656,7 @@ def perceive(
 
     deduped_cand_list = _dedup_candidates(filtered)
     out_dir.mkdir(parents=True, exist_ok=True)
+    before_frames = {p.name for p in out_dir.iterdir()} if out_dir.is_dir() else set()
     frames, dropped, extracted_ok, failed_extract = _extract_and_dedup(
         video_path,
         deduped_cand_list,
@@ -665,6 +666,23 @@ def perceive(
         cancel_event=cancel_event,
         is_cancelled=is_cancelled,
     )
+    from watch_skill.errors import WatchSkillError  # noqa: PLC0415
+    from watch_skill.health.storage import (  # noqa: PLC0415
+        active_storage_lease,
+        rollback_new_children,
+        safe_dir_bytes,
+    )
+
+    if (cur_lease := active_storage_lease()) is not None:
+        try:
+            cur_lease.renew(
+                planned_total_bytes=safe_dir_bytes(
+                    out_dir.parent if out_dir.name == "frames" else out_dir
+                )
+            )
+        except WatchSkillError:
+            rollback_new_children(out_dir, before_frames)
+            raise
 
     if do_ocr and frames:
         if (cancel_event is not None and cancel_event.is_set()) or (

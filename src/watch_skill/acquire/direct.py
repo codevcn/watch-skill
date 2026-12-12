@@ -27,6 +27,7 @@ def ffmpeg_pull(
     from watch_skill.health.storage import (  # noqa: PLC0415
         current_download_budget,
         run_subprocess_with_storage_budget,
+        safe_dir_bytes,
     )
 
     ctx_max, ctx_lease = current_download_budget()
@@ -34,6 +35,8 @@ def ffmpeg_pull(
     lease = lease if lease is not None else ctx_lease
     ffmpeg = require_binary("ffmpeg")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if lease is not None and max_bytes is not None:
+        max_bytes = lease.reserve_budget_up_to(max_bytes, minimum_bytes=1)
 
     base: list[str] = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y", "-i", url]
     if duration_seconds is not None:
@@ -50,7 +53,10 @@ def ffmpeg_pull(
         lease=lease,
     )
     if result.returncode != 0 or not dest.is_file() or dest.stat().st_size == 0:
+        dest.unlink(missing_ok=True)
         print("[watch-skill] stream copy failed — transcoding…", file=sys.stderr)
+        if lease is not None and max_bytes is not None:
+            max_bytes = lease.reserve_budget_up_to(max_bytes, minimum_bytes=1)
         transcode_cmd = base + ["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", str(dest)]
         result = run_subprocess_with_storage_budget(
             transcode_cmd,
@@ -61,6 +67,8 @@ def ffmpeg_pull(
         )
     if result.returncode != 0 or not dest.is_file() or dest.stat().st_size == 0:
         dest.unlink(missing_ok=True)
+        if lease is not None:
+            lease.renew(planned_total_bytes=safe_dir_bytes(dest.parent))
         raise AcquisitionError(
             "ffmpeg could not fetch the media URL",
             code="acquire.ffmpeg_pull_failed",

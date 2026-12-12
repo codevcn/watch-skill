@@ -362,7 +362,10 @@ def ask_video(
     source has demonstrably changed; ``allow_stale`` opts into reading the
     historical revision anyway.
     """
-    from watch_skill.health.storage import artifact_read_lease  # noqa: PLC0415
+    from watch_skill.health.storage import (  # noqa: PLC0415
+        artifact_read_lease,
+        protect_active_read_leases,
+    )
     from watch_skill.index.store import require_current
 
     video = get_video(video_id_or_source)
@@ -374,9 +377,12 @@ def ask_video(
         )
     freshness = require_current(video_id_or_source, allow_stale=allow_stale)
     read_refs = [video["id"]]
+    if video.get("source"):
+        read_refs.append(str(video["source"]))
     if video.get("frames_dir"):
         read_refs.append(Path(str(video["frames_dir"])).name)
     with artifact_read_lease(read_refs, purpose="ask_video_retrieval"):
+        protect_active_read_leases(*read_refs)
         hits = hybrid_search(question, video_id=video["id"], k=k)
         conn = connect()
         try:
@@ -415,7 +421,10 @@ def get_moment(
     allow_stale: bool = False,
 ) -> MomentContext:
     """Dense context around one moment: nearby frames, transcript, OCR."""
-    from watch_skill.health.storage import artifact_read_lease  # noqa: PLC0415
+    from watch_skill.health.storage import (  # noqa: PLC0415
+        artifact_read_lease,
+        protect_active_read_leases,
+    )
     from watch_skill.index.store import require_current
     from watch_skill.perceive.budget import validate_max_frames
 
@@ -430,10 +439,13 @@ def get_moment(
         )
     require_current(video_id_or_source, allow_stale=allow_stale)
     read_refs = [video["id"]]
+    if video.get("source"):
+        read_refs.append(str(video["source"]))
     if video.get("frames_dir"):
         read_refs.append(Path(str(video["frames_dir"])).name)
     lo, hi = timestamp - window / 2, timestamp + window / 2
     with artifact_read_lease(read_refs, purpose="get_moment"):
+        protect_active_read_leases(*read_refs)
         conn = connect()
         try:
             frames = conn.execute(

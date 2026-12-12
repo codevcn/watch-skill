@@ -189,22 +189,34 @@ def _build_engine(lang: str):
     if lang != "default":
         params.update(_script_params(lang))
     try:
-        from watch_skill.health.storage import reserve_storage  # noqa: PLC0415
+        from watch_skill.health.storage import (  # noqa: PLC0415
+            reserve_storage,
+            rollback_new_children,
+            safe_dir_bytes,
+        )
         from watch_skill.policy import Channel, guard_egress  # noqa: PLC0415
 
         has_cached = _ocr_assets_ready(models_dir, params)
         if not has_cached:
             guard_egress(Channel.SOURCE)
         est_ocr_bytes = 0 if has_cached else 25 * 1024 * 1024
+        before_entries = {p.name for p in models_dir.iterdir()} if models_dir.is_dir() else set()
         with (
             reserve_storage(
                 estimated_bytes=est_ocr_bytes,
                 purpose="ocr_model_download",
                 tracked_paths=[models_dir],
-            ),
+            ) as ocr_lease,
             _offline_rapidocr_download_guard(),
         ):
-            _engines[lang] = RapidOCR(params=params)
+            engine = RapidOCR(params=params)
+            if not has_cached:
+                try:
+                    ocr_lease.renew(planned_total_bytes=safe_dir_bytes(models_dir))
+                except WatchSkillError:
+                    rollback_new_children(models_dir, before_entries)
+                    raise
+            _engines[lang] = engine
     except WatchSkillError:
         raise
     except Exception as exc:
