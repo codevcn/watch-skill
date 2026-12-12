@@ -155,4 +155,4 @@ def test_real_asr_sends_nothing_over_the_network(speech_fixture: dict) -> None:
         socket.socket.connect = original
 
     assert calls == [], f"the local ASR path made {len(calls)} outbound calls"
-    assert transcript.segments and transcript.full_text().strip()
+    assert transcript.segments and transcript.formatted().strip()
