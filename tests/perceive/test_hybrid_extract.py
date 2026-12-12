@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -11,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 from watch_skill import config
 from watch_skill.errors import PerceptionError
@@ -626,11 +627,27 @@ def test_r2_ffprobe_ground_truth_pts_cfr_vfr_bframe_and_nonzero_ts(tmp_path: Pat
         return start_time, pts
 
     cfr = tmp_path / "gt_cfr.mp4"
+    vfr_a = tmp_path / "gt_vfr_a.mp4"
+    vfr_b = tmp_path / "gt_vfr_b.mp4"
+    vfr = tmp_path / "gt_vfr.mp4"
     bframe = tmp_path / "gt_bframe.mp4"
     nz_ts = tmp_path / "gt_nonzero.ts"
     subprocess.run(
         [_ffmpeg(), "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=2",
          "-c:v", "libx264", "-pix_fmt", "yuv420p", str(cfr)], check=True
+    )
+    subprocess.run(
+        [_ffmpeg(), "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=2:duration=1",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vfr_a)], check=True
+    )
+    subprocess.run(
+        [_ffmpeg(), "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=20:duration=1",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vfr_b)], check=True
+    )
+    subprocess.run(
+        [_ffmpeg(), "-y", "-loglevel", "error", "-i", str(vfr_a), "-i", str(vfr_b),
+         "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]",
+         "-fps_mode", "vfr", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vfr)], check=True
     )
     subprocess.run(
         [_ffmpeg(), "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15:duration=3",
@@ -643,6 +660,7 @@ def test_r2_ffprobe_ground_truth_pts_cfr_vfr_bframe_and_nonzero_ts(tmp_path: Pat
 
     for label, clip, reqs in (
         ("cfr", cfr, [0.2, 1.0, 1.8]),
+        ("vfr", vfr, [0.0, 0.5, 1.15, 1.75]),
         ("bframe", bframe, [0.4, 1.4, 2.6]),
         ("nz_ts", nz_ts, [0.3, 1.0, 1.7]),
     ):
@@ -655,31 +673,47 @@ def test_r2_ffprobe_ground_truth_pts_cfr_vfr_bframe_and_nonzero_ts(tmp_path: Pat
         )
         assert len(res) == len(reqs)
         assert all(f.ok and f.path and f.path.is_file() for f in res)
-        for f in res:
-            nearest_gt = min(rel_gt, key=lambda g: abs(g - f.actual_seconds))
+        for idx_f, f in enumerate(res):
+            gt_idx, nearest_gt = min(enumerate(rel_gt), key=lambda pair: abs(pair[1] - f.actual_seconds))
             assert abs(nearest_gt - f.actual_seconds) <= 0.002, (label, f.requested_seconds, f.actual_seconds, nearest_gt)
+
+            # Extract reference frame directly by decoded frame index `gt_idx` and compare pixels & pHash identity
+            ref_img = tmp_path / f"ref_{label}_{idx_f}.jpg"
+            subprocess.run(
+                [_ffmpeg(), "-y", "-loglevel", "error", "-i", str(clip),
+                 "-vf", f"select=eq(n\\,{gt_idx}),scale=512:-2", "-frames:v", "1", "-fps_mode", "vfr", str(ref_img)],
+                check=True,
+            )
+            with Image.open(f.path) as got_im, Image.open(ref_img) as exp_im:
+                exp_resized = exp_im.convert("RGB").resize(got_im.size)
+                diff = ImageChops.difference(got_im.convert("RGB"), exp_resized)
+                mae = float(np.asarray(diff, dtype=np.float64).mean())
+                assert mae <= 12.0, f"{label} frame identity mismatch at gt_idx={gt_idx}: mae={mae:.2f}"
 
 
 def test_r2_real_ffmpeg_popen_cancellation_terminates_os_pid(tmp_path: Path, monkeypatch) -> None:
+    import ctypes
+    import sys
+
     # Build a synthetic input with slow CPU filter expression so a real ffmpeg OS process runs long enough to cancel.
     clip = tmp_path / "real_cancel.mp4"
     _make_static_clip(clip, duration=4.0, fps=30)
     ev = threading.Event()
-    spawned_pids: list[int] = []
+    spawned_procs: list[subprocess.Popen] = []
     real_popen = hybrid.subprocess.Popen
 
     def spy_popen(cmd, *args, **kwargs):
         proc = real_popen(cmd, *args, **kwargs)
-        spawned_pids.append(proc.pid)
+        spawned_procs.append(proc)
         return proc
 
     monkeypatch.setattr(hybrid.subprocess, "Popen", spy_popen)
 
     def _trigger() -> None:
         deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline and not spawned_pids:
+        while time.monotonic() < deadline and not spawned_procs:
             threading.Event().wait(0.02)
-        if spawned_pids:
+        if spawned_procs:
             threading.Event().wait(0.05)
             ev.set()
 
@@ -695,8 +729,25 @@ def test_r2_real_ffmpeg_popen_cancellation_terminates_os_pid(tmp_path: Path, mon
     finally:
         t.join(timeout=5.0)
 
-    assert spawned_pids, "expected real ffmpeg child process to spawn"
+    assert spawned_procs, "expected real ffmpeg child process to spawn"
     assert any((not item.ok) and ("cancel" in (item.error or "").lower()) for item in out)
+    # Verify every spawned child process handle actually exited and OS PID is dead
+    for proc in spawned_procs:
+        rc = proc.poll()
+        assert rc is not None, f"ffmpeg child PID {proc.pid} still running after cancellation!"
+        if sys.platform == "win32":
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = k32.OpenProcess(0x1000, False, int(proc.pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+            if handle:
+                try:
+                    code = ctypes.c_ulong()
+                    if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                        assert code.value != 259, f"OS PID {proc.pid} still STILL_ACTIVE (259)"
+                finally:
+                    k32.CloseHandle(handle)
+        else:
+            with pytest.raises(ProcessLookupError):
+                os.kill(proc.pid, 0)
     # Verify no stage_* directory left behind after termination
     stage_leftovers = list((tmp_path / "real_cancel_out").glob("stage_*"))
     assert stage_leftovers == []

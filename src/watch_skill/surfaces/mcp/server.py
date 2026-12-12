@@ -622,6 +622,7 @@ def get_timeline(
     `scene`, `frame` path metadata — never inline images or LLM calls) with
     optional time bounds and revision-bound cursor pagination (max 200 items)."""
     from watch_skill.index import get_timeline as _get_timeline
+    from watch_skill.index.inspect import serialize_timeline_payload
 
     try:
         payload = _get_timeline(
@@ -634,7 +635,7 @@ def get_timeline(
         )
     except WatchSkillError as exc:
         return _error_payload(exc)
-    return json.dumps(payload, ensure_ascii=False, indent=2)
+    return serialize_timeline_payload(payload)
 
 
 @mcp.tool

@@ -475,8 +475,30 @@ def _build_timeline_envelope(
     }
 
 
+def serialize_timeline_payload(payload: dict[str, Any]) -> str:
+    """Canonical public timeline JSON serializer shared by wire surfaces."""
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
 def _envelope_utf8_bytes(payload: dict[str, Any]) -> int:
-    return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    # Account for both indented MCP serialization and the CLI OutputEnvelope wrapper so
+    # every supported wire representation stays strictly within 32768 UTF-8 bytes.
+    mcp_bytes = len(serialize_timeline_payload(payload).encode("utf-8"))
+    cli_wrapped = {
+        "schema_version": "1.0",
+        "ok": True,
+        "command": "timeline",
+        "video_id": payload.get("video_id"),
+        "answer": None,
+        "confidence": None,
+        "evidence": [],
+        "frame_paths": [],
+        "data": payload,
+        "error": None,
+    }
+    # Account for emit_json's trailing newline (`+ "\n"` -> +1 byte).
+    cli_bytes = len((json.dumps(cli_wrapped, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    return max(mcp_bytes, cli_bytes)
 
 
 def get_timeline(

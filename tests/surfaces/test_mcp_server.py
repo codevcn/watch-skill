@@ -527,3 +527,131 @@ print(json.dumps({{
         assert payload["emb_dim_2"] == 384
         assert payload["reloaded_emb"] >= 1
 
+
+def test_r3_mcp_cli_rest_timeline_wire_payloads_stay_within_32k_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3-A05: Actual MCP, CLI --json, and REST timeline wire payloads never exceed 32768 UTF-8 bytes."""
+    import json
+
+    from fastapi.testclient import TestClient
+    from PIL import Image
+    from typer.testing import CliRunner
+
+    from watch_skill import config
+    from watch_skill.acquire import AcquireResult
+    from watch_skill.acquire.sources import SourceKind
+    from watch_skill.index.db import connect
+    from watch_skill.index.store import index_watch_result, set_scene_description
+    from watch_skill.perceive.types import Frame, PerceptionResult, VideoMetadata
+    from watch_skill.surfaces.api.app import create_app
+    from watch_skill.surfaces.cli.main import app as cli_app
+    from watch_skill.surfaces.mcp import server as mcp_server
+    from watch_skill.transcribe.types import Segment, Transcript
+    from watch_skill.watch import WatchResult
+
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(tmp_path / "tl_wire_data"))
+    monkeypatch.setenv("WATCHSKILL_OFFLINE", "1")
+    config.reset_settings()
+
+    vid_file = tmp_path / "wire.mp4"
+    vid_file.write_bytes(b"wire_cap_video")
+    frame_img = tmp_path / "wire_f0.jpg"
+    Image.new("RGB", (32, 32), (10, 20, 30)).save(frame_img)
+
+    # Fill near-boundary multi-item records + oversized Unicode transcript & scene description
+    segs = [
+        Segment(float(i), float(i) + 0.8, f"seg_{i:02d}_" + ("éあ中" * 350))
+        for i in range(6)
+    ]
+    segs.append(Segment(10.0, 15.0, "TAIL_UNI_" + ("🚀日本語TiếngViệt" * 2800)))
+    res = WatchResult(
+        acquisition=AcquireResult(source=str(vid_file), kind=SourceKind.LOCAL_FILE, video_path=vid_file, acquirer="local"),
+        metadata=VideoMetadata(duration_seconds=20.0, width=320, height=180, fps=10.0, codec="h264", has_audio=True, size_bytes=14),
+        perception=PerceptionResult(
+            source=str(vid_file),
+            metadata=VideoMetadata(duration_seconds=20.0, width=320, height=180, fps=10.0, codec="h264", has_audio=True, size_bytes=14),
+            frames=[Frame(index=0, timestamp_seconds=0.5, path=frame_img, scene_id=0, phash="0", reason="scene-start")],
+            scene_count=1, candidate_count=1, deduped_count=0, engine="uniform",
+        ),
+        transcript=Transcript(segments=segs, source="captions"),
+        work_dir=tmp_path,
+    )
+    vid = index_watch_result(res, describe_scenes=False)
+    scene_big = "SCENE_DESC_" + ("こんにちは🌟" * 3200)
+    conn = connect()
+    try:
+        scene_row = conn.execute("SELECT id FROM scenes WHERE video_id = ? LIMIT 1", (vid,)).fetchone()
+        assert scene_row is not None
+        set_scene_description(conn, int(scene_row["id"]), scene_big)
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 1. MCP wire tool loop (reconstruct full transcript & scene without losing content)
+    cursor: str | None = None
+    reconstructed_seg = ""
+    reconstructed_scene = ""
+    pages = 0
+    while True:
+        raw_mcp = mcp_server.get_timeline(vid, modalities=["transcript", "scene"], limit=200, cursor=cursor)
+        assert isinstance(raw_mcp, str)
+        assert len(raw_mcp.encode("utf-8")) <= 32768, (
+            f"MCP page {pages} exceeded 32768 UTF-8 bytes: {len(raw_mcp.encode('utf-8'))}"
+        )
+        obj = json.loads(raw_mcp)
+        pages += 1
+        assert pages <= 40, "infinite pagination loop"
+        for it in obj["items"]:
+            if it["modality"] == "transcript" and str(it["text"]).startswith("TAIL_UNI_") or (
+                it["modality"] == "transcript" and it["timestamp"] == 10.0
+            ):
+                reconstructed_seg += it["text"]
+            if it["modality"] == "scene":
+                reconstructed_scene += it.get("description") or ""
+        if not obj["has_more"]:
+            break
+        cursor = obj["next_cursor"]
+        assert cursor
+    assert reconstructed_seg == segs[-1].text
+    assert reconstructed_scene == scene_big
+
+    # 2. CLI `--json` wire output stays <= 32768 bytes on every page
+    runner = CliRunner()
+    cli_cursor: str | None = None
+    cli_pages = 0
+    while True:
+        args = ["timeline", vid, "--modality", "transcript", "--modality", "scene", "--limit", "200", "--json"]
+        if cli_cursor:
+            args.extend(["--cursor", cli_cursor])
+        r_cli = runner.invoke(cli_app, args)
+        assert r_cli.exit_code == 0, r_cli.output
+        assert len(r_cli.stdout.encode("utf-8")) <= 32768, (
+            f"CLI page {cli_pages} exceeded 32768 UTF-8 bytes: {len(r_cli.stdout.encode('utf-8'))}"
+        )
+        cli_obj = json.loads(r_cli.stdout)
+        cli_pages += 1
+        assert cli_pages <= 40
+        if not cli_obj["data"]["has_more"]:
+            break
+        cli_cursor = cli_obj["data"]["next_cursor"]
+
+    # 3. REST wire output stays <= 32768 bytes on every page
+    api_client = TestClient(create_app())
+    rest_cursor: str | None = None
+    rest_pages = 0
+    while True:
+        params: dict[str, object] = {"modalities": ["transcript", "scene"], "limit": 200}
+        if rest_cursor:
+            params["cursor"] = rest_cursor
+        r_rest = api_client.get(f"/v1/videos/{vid}/timeline", params=params)
+        assert r_rest.status_code == 200
+        assert len(r_rest.content) <= 32768, f"REST page {rest_pages} exceeded 32768 bytes: {len(r_rest.content)}"
+        rest_obj = r_rest.json()
+        rest_pages += 1
+        assert rest_pages <= 40
+        if not rest_obj["has_more"]:
+            break
+        rest_cursor = rest_obj["next_cursor"]
+
+

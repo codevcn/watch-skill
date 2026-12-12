@@ -646,7 +646,7 @@ def timeline(
             video_id=data["video_id"],
             answer=None,
             confidence=None,
-            evidence=data["items"],
+            evidence=[],
             frame_paths=[],
             data=data,
         ))
