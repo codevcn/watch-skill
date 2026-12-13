@@ -102,7 +102,14 @@ def _pick_subtitle(out_dir: Path, original_lang: str | None = None) -> Path | No
     return (preferred or candidates)[0]
 
 
-def _ensure_original_subs(out_dir: Path, url: str, info: dict[str, Any]) -> None:
+def _ensure_original_subs(
+    out_dir: Path,
+    url: str,
+    info: dict[str, Any],
+    *,
+    max_bytes: int | None = None,
+    lease: Any | None = None,
+) -> None:
     """Fetch the original-language track when the first pass missed it.
 
     The first pass uses the configured ``subtitle_langs`` (default en.*); for
@@ -114,6 +121,9 @@ def _ensure_original_subs(out_dir: Path, url: str, info: dict[str, Any]) -> None
         return
     if any(c.name.lower().split(".")[-2].startswith(lang) for c in out_dir.glob("media*.vtt")):
         return
+    from watch_skill.health.storage import safe_dir_bytes  # noqa: PLC0415
+
+    before_subs = {p.name for p in out_dir.iterdir()} if out_dir.is_dir() else set()
     args = [
         "--skip-download",
         "--write-subs", "--write-auto-subs",
@@ -122,7 +132,28 @@ def _ensure_original_subs(out_dir: Path, url: str, info: dict[str, Any]) -> None
         "--no-playlist", "--ignore-errors",
         "-o", str(out_dir / "media.%(ext)s"),
     ]
+    if max_bytes is not None:
+        headroom = int(max_bytes) - safe_dir_bytes(out_dir)
+        if headroom <= 0:
+            raise WatchSkillError(
+                "remaining write quota exhausted before subtitle download",
+                code="storage.quota_exceeded",
+                fix="free disk space, raise WATCHSKILL_DATA_MAX_BYTES, or run `watch-skill clean --apply`",
+            )
+        args.extend(["--max-filesize", str(headroom)])
     _run_yt_dlp(args, url, timeout=300.0)
+    after = safe_dir_bytes(out_dir)
+    if max_bytes is not None and after > int(max_bytes):
+        for p in list(out_dir.iterdir()):
+            if p.name not in before_subs and p.is_file():
+                p.unlink(missing_ok=True)
+        raise WatchSkillError(
+            f"subtitle download exceeded aggregate quota ({after} B > {int(max_bytes)} B)",
+            code="storage.quota_exceeded",
+            fix="free disk space, raise WATCHSKILL_DATA_MAX_BYTES, or run `watch-skill clean --apply`",
+        )
+    if lease is not None:
+        lease.renew(planned_total_bytes=after)
 
 
 def _pick_video(out_dir: Path) -> Path | None:
@@ -265,13 +296,31 @@ def _download_once(
     if lease is not None and max_bytes is not None:
         max_bytes = lease.reserve_budget_up_to(max_bytes, minimum_bytes=1)
 
+    def _compute_stream_cap(selector: str) -> int | None:
+        if max_bytes is None:
+            return None
+        used_now = safe_dir_bytes(out_dir)
+        meta_reserve = min(65_536, max(4096, int(max_bytes) // 10))
+        media_agg = int(max_bytes) - used_now - meta_reserve
+        divisor = 4 if "+" in selector else 2
+        per_stream = media_agg // divisor
+        if media_agg <= 0 or per_stream <= 0:
+            raise WatchSkillError(
+                f"remaining write headroom ({max(0, int(max_bytes) - used_now)} bytes) is too small "
+                "for yt-dlp download and metadata",
+                code="storage.quota_exceeded",
+                fix="free disk space, raise WATCHSKILL_DATA_MAX_BYTES, or run `watch-skill clean --apply`",
+            )
+        return per_stream
+
     def attempt(selector: str):
         args = [
             "-N", "8", "-f", selector, "--merge-output-format", "mp4",
             *_common_subtitle_args(), "-o", str(out_dir / "media.%(ext)s"),
         ]
-        if max_bytes is not None and max_bytes > 0:
-            args.extend(["--max-filesize", str(int(max_bytes))])
+        stream_cap = _compute_stream_cap(selector)
+        if stream_cap is not None:
+            args.extend(["--max-filesize", str(stream_cap)])
         return _run_yt_dlp(args, url)
 
     audio_status = "audio_expected"
@@ -335,9 +384,9 @@ def _download_once(
                      "audio_status": audio_status},
         )
     if lease is not None and video.is_file():
-        lease.renew(planned_total_bytes=video.stat().st_size)
+        lease.renew(planned_total_bytes=safe_dir_bytes(out_dir))
     info = _read_info(out_dir, url)
-    _ensure_original_subs(out_dir, url, info)
+    _ensure_original_subs(out_dir, url, info, max_bytes=max_bytes, lease=lease)
     return {
         "video_path": video,
         "subtitle_path": _pick_subtitle(out_dir, original_lang=info.get("language")),

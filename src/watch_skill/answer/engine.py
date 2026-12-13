@@ -259,7 +259,7 @@ def answer_question(
     abstained anyway rather than answering on thinner evidence."""
     from watch_skill.health.storage import (  # noqa: PLC0415
         artifact_read_lease,
-        protect_active_read_leases,
+        require_consistent_reader_lease,
     )
     from watch_skill.index.store import require_current  # noqa: PLC0415
 
@@ -289,7 +289,7 @@ def answer_question(
 
     with ExitStack() as _read_stack:
         _read_stack.enter_context(artifact_read_lease(read_refs, purpose="ask_video"))
-        protect_active_read_leases(*read_refs)
+        require_consistent_reader_lease(video["id"], *read_refs)
         return _answer_question_body(
             video=video,
             question=question,

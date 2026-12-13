@@ -328,7 +328,7 @@ def watch_and_index(
     if out_dir is not None:
         lifecycle_refs.append(Path(out_dir).resolve().name)
 
-    with artifact_read_lease(lifecycle_refs, purpose="watch_and_index"):
+    with artifact_read_lease(lifecycle_refs, purpose="watch_and_index", lease_kind="write_pipeline"):
         result = watch(
             source,
             start_seconds=start_seconds,
@@ -354,7 +354,7 @@ def watch_and_index(
             wd = getattr(result, "work_dir", None)
             work_ref = wd.name if wd else ""
             idx_refs = [r for r in (*lifecycle_refs, work_ref) if r]
-            with artifact_read_lease(idx_refs, purpose="watch_and_index_commit"):
+            with artifact_read_lease(idx_refs, purpose="watch_and_index_commit", lease_kind="write_pipeline"):
                 if before_index is not None:
                     before_index()
                 elif on_progress is not None:

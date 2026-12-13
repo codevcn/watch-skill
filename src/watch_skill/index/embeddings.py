@@ -112,9 +112,13 @@ def _get_model(name: str):
 
                     guard_egress(Channel.SOURCE)
                     cache_p = Path(cache_dir)
-                    has_cached = cache_p.is_dir() and any(cache_p.rglob("*.onnx"))
-                    est_model_bytes = 0 if has_cached else 95 * 1024 * 1024
+                    est_model_bytes = 95 * 1024 * 1024
                     before_entries = {p.name for p in cache_p.iterdir()} if cache_p.is_dir() else set()
+                    before_rel = (
+                        {p.relative_to(cache_p).as_posix() for p in cache_p.rglob("*")}
+                        if cache_p.is_dir()
+                        else set()
+                    )
                     with reserve_storage(
                         estimated_bytes=est_model_bytes,
                         purpose="embedding_model_download",
@@ -125,12 +129,22 @@ def _get_model(name: str):
                             cache_dir=cache_dir,
                             local_files_only=False,
                         )
-                        if not has_cached:
-                            try:
-                                emb_lease.renew(planned_total_bytes=safe_dir_bytes(cache_p))
-                            except WatchSkillError:
-                                rollback_new_children(cache_p, before_entries)
-                                raise
+                        try:
+                            emb_lease.renew(planned_total_bytes=safe_dir_bytes(cache_p))
+                        except WatchSkillError:
+                            rollback_new_children(cache_p, before_entries)
+                            if cache_p.is_dir():
+                                for added in sorted(
+                                    cache_p.rglob("*"),
+                                    key=lambda item: len(item.parts),
+                                    reverse=True,
+                                ):
+                                    if added.relative_to(cache_p).as_posix() not in before_rel:
+                                        if added.is_dir():
+                                            added.rmdir()
+                                        else:
+                                            added.unlink(missing_ok=True)
+                            raise
                         _models[name] = loaded_model
                 _tracker.touch(name)
                 _locally_cached.add(name)

@@ -85,7 +85,13 @@ def extract_audio(
                 window += ["-ss", f"{start_seconds:.3f}"]
             if end_seconds is not None:
                 window += ["-to", f"{end_seconds:.3f}"]
-            fs_args = ["-fs", str(int(max_audio))] if (max_audio is not None and max_audio > 0) else []
+            if max_audio is not None and max_audio <= 0:
+                raise WatchSkillError(
+                    "remaining storage quota is exhausted before audio extraction",
+                    code="storage.quota_exceeded",
+                    fix="run `watch-skill clean --all` or raise WATCHSKILL_DATA_MAX_BYTES",
+                )
+            fs_args = ["-fs", str(int(max_audio))] if max_audio is not None else []
             cmd = [
                 str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y",
                 "-protocol_whitelist", "file,pipe",
@@ -209,11 +215,18 @@ def split_audio(
                 if rem is not None:
                     cur_t = sum(safe_dir_bytes(p) for p in lease._tracked_paths) if lease._tracked_paths else 0
                     max_chunk = max(0, (rem + lease.reserved_bytes) - cur_t)
+                    if max_chunk <= 0:
+                        raise WatchSkillError(
+                            "remaining storage quota is exhausted before audio chunk split",
+                            code="storage.quota_exceeded",
+                            fix="run `watch-skill clean --all` or raise WATCHSKILL_DATA_MAX_BYTES",
+                        )
+            fs_args = ["-fs", str(int(max_chunk))] if max_chunk is not None else []
             cmd = [
                 str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y",
                 "-protocol_whitelist", "file,pipe",
                 "-ss", f"{offset:.3f}", "-i", str(full_audio.resolve()),
-                "-t", f"{duration:.3f}", "-c", "copy", str(staged.resolve()),
+                "-t", f"{duration:.3f}", "-c", "copy", *fs_args, str(staged.resolve()),
             ]
             result = run_subprocess_with_storage_budget(
                 cmd,

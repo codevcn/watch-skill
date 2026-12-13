@@ -39,7 +39,11 @@ def _http_error(exc: WatchSkillError) -> HTTPException:
     """Map a structured engine error onto an HTTP status, body preserved."""
     prefix = exc.code.split(".", 1)[0]
     status = _HTTP_STATUS_BY_PREFIX.get(prefix, 500)
-    if exc.code.endswith((".not_found", ".unknown_video", ".video_not_found")):
+    if exc.code in {"storage.busy", "storage.in_use", "storage.lock_timeout", "storage.lease_released"}:
+        status = 409
+    elif exc.code == "storage.quota_exceeded":
+        status = 507
+    elif exc.code.endswith((".not_found", ".unknown_video", ".video_not_found")):
         status = 404
     elif ".invalid_" in exc.code or exc.code.endswith(".cursor_stale"):
         status = 422
@@ -191,7 +195,7 @@ def create_app() -> FastAPI:
             start_seconds, end_seconds, cues = parse_watch_times(
                 req.start, req.end, req.timestamps
             )
-            with artifact_read_lease([req.source], purpose="rest_watch_response"):
+            with artifact_read_lease([req.source], purpose="rest_watch_response", lease_kind="write_pipeline"):
                 result = watch_and_index(
                     req.source,
                     start_seconds=start_seconds,

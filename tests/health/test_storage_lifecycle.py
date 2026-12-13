@@ -1716,3 +1716,425 @@ def test_r4_live_writer_swap_race_and_forget_lease_protection(
     assert not (data_dir / "frames" / vid_live).exists()
 
 
+def test_r5_bounded_writes_embeddings_fallback_and_augmentation_quota(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """R5-A01 & R5-A02: Conservative multi-stream external write bounds (pre-launch + live max observed),
+    audio split/perception mid-write bounds, embeddings partial/foreign ONNX online reservation/rollback,
+    and scene-description augmentation pre-commit rollback."""
+    import shutil
+    import threading
+    import time
+
+    from fastapi.testclient import TestClient  # noqa: F401
+    from PIL import Image as PILImage
+
+    from watch_skill import watch as watch_mod
+    from watch_skill.acquire import AcquireResult, direct, ytdlp
+    from watch_skill.acquire.sources import SourceKind
+    from watch_skill.errors import WatchSkillError
+    from watch_skill.index import embeddings as emb_mod
+    from watch_skill.index import store as idx_store
+    from watch_skill.perceive import hybrid as hybrid_mod
+    from watch_skill.perceive.types import Frame, PerceptionResult, VideoMetadata
+    from watch_skill.transcribe import audio as audio_mod
+    from watch_skill.transcribe.types import Segment, Transcript
+
+    data_dir = tmp_path / "r5_quota_data"
+    data_dir.mkdir()
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("WATCHSKILL_MIN_FREE_BYTES", "0")
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", "0")
+    config.reset_settings()
+
+    # 1. R5-A01 ytdlp multi-stream conservative --max-filesize & pre-launch tiny headroom refusal.
+    base_used = storage.collect_storage_inventory().total_bytes
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", str(base_used + 300_000))
+    config.reset_settings()
+    dl_dir = data_dir / "cache" / "ytdlp_agg"
+    seen_args: list[list[str]] = []
+    max_observed = 0
+    stop_sample = threading.Event()
+
+    def _sampler() -> None:
+        nonlocal max_observed
+        while not stop_sample.is_set():
+            b = storage.safe_dir_bytes(dl_dir)
+            if b > max_observed:
+                max_observed = b
+            time.sleep(0.005)
+
+    def _compliant_ytdlp(args: list[str], url: str, timeout: float = 3600.0):
+        import subprocess as _sp  # noqa: PLC0415
+
+        seen_args.append(list(args))
+        cap = int(args[args.index("--max-filesize") + 1]) if "--max-filesize" in args else 10**9
+        if "--skip-download" in args:
+            (dl_dir / "media.en.vtt").write_text("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nok\n", encoding="utf-8")
+            return _sp.CompletedProcess(["yt-dlp"], 0, "", "")
+        # Simulate simultaneous video stream + audio stream + merged mp4 obeying cap + metadata.
+        v_part = dl_dir / "media.f137.mp4"
+        a_part = dl_dir / "media.f140.m4a"
+        v_part.write_bytes(b"V" * cap)
+        a_part.write_bytes(b"A" * cap)
+        time.sleep(0.03)
+        merged = dl_dir / "media.mp4"
+        merged.write_bytes(b"M" * cap)
+        time.sleep(0.03)
+        v_part.unlink(missing_ok=True)
+        a_part.unlink(missing_ok=True)
+        (dl_dir / "media.info.json").write_text('{"title":"agg","language":"en"}', encoding="utf-8")
+        (dl_dir / "media.en.vtt").write_text("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhi\n", encoding="utf-8")
+        return _sp.CompletedProcess(["yt-dlp"], 0, "", "")
+
+    monkeypatch.setattr(ytdlp, "_run_yt_dlp", _compliant_ytdlp)
+    t_samp = threading.Thread(target=_sampler, daemon=True)
+    t_samp.start()
+    try:
+        with storage.reserve_storage(estimated_bytes=200_000, purpose="ytdlp_agg", tracked_paths=[dl_dir]) as y_lease:
+            res_dl = ytdlp._download_once(
+                "https://example.com/v", dl_dir, audio_only=False, max_bytes=250_000, lease=y_lease
+            )
+    finally:
+        stop_sample.set()
+        t_samp.join(timeout=2.0)
+    assert res_dl["video_path"].is_file()
+    max_filesize_passed = int(seen_args[0][seen_args[0].index("--max-filesize") + 1])
+    assert max_filesize_passed <= 250_000 // 3, f"expected conservative multi-stream cap, got {max_filesize_passed}"
+    assert max_observed <= 250_000, f"peak observed {max_observed} exceeded aggregate budget 250000"
+
+    # Pre-launch refusal when remaining headroom cannot fit minimal media+meta margin.
+    spawned_tiny = 0
+
+    def _fail_if_spawned(*_a, **_kw):
+        nonlocal spawned_tiny
+        spawned_tiny += 1
+        raise AssertionError("yt-dlp should not launch under tiny headroom")
+
+    monkeypatch.setattr(ytdlp, "_run_yt_dlp", _fail_if_spawned)
+    tiny_dir = data_dir / "cache" / "ytdlp_tiny"
+    with storage.reserve_storage(estimated_bytes=1, purpose="ytdlp_tiny", tracked_paths=[tiny_dir]) as t_lease:
+        with pytest.raises(WatchSkillError) as tiny_err:
+            ytdlp._download_once("https://example.com/v", tiny_dir, audio_only=False, max_bytes=256, lease=t_lease)
+        assert tiny_err.value.code == "storage.quota_exceeded"
+    assert spawned_tiny == 0
+
+    # R5-A01 split_audio must pass -fs and refuse before launch when remaining headroom <= 0.
+    split_cmds: list[list[str]] = []
+
+    def _fake_split_sub(cmd, **_kw):
+        import subprocess as _sp  # noqa: PLC0415
+
+        split_cmds.append(list(cmd))
+        Path(cmd[-1]).write_bytes(b"C" * 512)
+        return _sp.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(storage, "run_subprocess_with_storage_budget", _fake_split_sub)
+    monkeypatch.setattr(audio_mod, "require_binary", lambda _n: Path("ffmpeg"))
+    full_aud = tmp_path / "full.mp3"
+    full_aud.write_bytes(b"FULL")
+    split_work = data_dir / "tmp" / "split_ok"
+    split_work.mkdir(parents=True, exist_ok=True)
+    with storage.reserve_storage(estimated_bytes=50_000, purpose="split", tracked_paths=[split_work]) as s_lease:
+        with storage.storage_lease_scope(s_lease):
+            chunks = audio_mod.split_audio(full_aud, split_work, [(0.0, 2.0)])
+    assert len(chunks) == 1
+    assert "-fs" in split_cmds[0], f"split_audio omitted -fs bound: {split_cmds[0]}"
+
+    # R5-A01 direct.ffmpeg_pull refuses before launch if max_bytes < 512.
+    direct_spawned = 0
+    monkeypatch.setattr(direct, "require_binary", lambda _n: Path("ffmpeg"))
+    monkeypatch.setattr(
+        storage, "run_subprocess_with_storage_budget",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("ffmpeg_pull must refuse tiny cap before launch")),
+    )
+    with pytest.raises(WatchSkillError) as dir_err:
+        direct.ffmpeg_pull("https://example.com/a.mp4", data_dir / "cache" / "d.mp4", max_bytes=256)
+    assert dir_err.value.code == "storage.quota_exceeded"
+    assert direct_spawned == 0
+
+    # 2. R5-A02 embeddings._get_model() must NOT zero-reserve or skip rollback when another model's .onnx exists.
+    shutil.rmtree(dl_dir, ignore_errors=True)
+    shutil.rmtree(split_work, ignore_errors=True)
+    fast_dir = data_dir / "models" / "fastembed"
+    foreign_dir = fast_dir / "models--other--foreign"
+    foreign_dir.mkdir(parents=True, exist_ok=True)
+    foreign_onnx = foreign_dir / "model.onnx"
+    foreign_onnx.write_bytes(b"F" * 10_000)
+
+    monkeypatch.setenv("WATCHSKILL_OFFLINE", "0")
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", str(storage.collect_storage_inventory().total_bytes + 40_000))
+    config.reset_settings()
+    monkeypatch.setattr(emb_mod, "_models", {})
+    monkeypatch.setattr(emb_mod, "_unavailable", False)
+    seen_emb_reserved: list[int] = []
+    orig_reserve = storage.reserve_storage
+
+    def _spy_reserve(*args, **kwargs):
+        if kwargs.get("purpose") == "embedding_model_download":
+            seen_emb_reserved.append(int(kwargs.get("estimated_bytes", 0)))
+        return orig_reserve(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "reserve_storage", _spy_reserve)
+
+    class _FakeTextEmbedding:
+        def __init__(self, *, model_name: str, cache_dir: str, local_files_only: bool = False):
+            if local_files_only:
+                raise RuntimeError("missing target model locally")
+            target_dir = Path(cache_dir) / "models--qdrant--target"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            (target_dir / "model.onnx").write_bytes(b"N" * 80_000)
+
+    import fastembed as real_fastembed  # noqa: PLC0415
+
+    monkeypatch.setattr(real_fastembed, "TextEmbedding", _FakeTextEmbedding)
+    with pytest.raises(WatchSkillError) as emb_err:
+        emb_mod._get_model("BAAI/bge-small-en-v1.5")
+    assert emb_err.value.code == "storage.quota_exceeded"
+    assert seen_emb_reserved and seen_emb_reserved[0] > 0, "foreign .onnx must not cause zero-byte online reservation"
+    assert foreign_onnx.is_file(), "rollback must preserve pre-existing foreign model files"
+    assert not (fast_dir / "models--qdrant--target").exists(), "oversized new model dir must roll back"
+
+    # 3. R5-A02 index_watch_result(describe_scenes=True) must roll back scene descriptions BEFORE commit on quota overflow.
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", "20000000")
+    config.reset_settings()
+    monkeypatch.setattr(emb_mod, "embed_texts", lambda texts, **_kw: [[0.1] * 384 for _ in texts])
+    idx_src = tmp_path / "aug_quota.mp4"
+    idx_src.write_bytes(b"AUG_SRC")
+    idx_frame = tmp_path / "aug_frame.jpg"
+    PILImage.new("RGB", (16, 16), (12, 34, 56)).save(idx_frame)
+    meta_a = VideoMetadata(duration_seconds=4.0, width=64, height=64, fps=10.0, codec="h264", has_audio=False, size_bytes=7)
+    res_aug = watch_mod.WatchResult(
+        acquisition=AcquireResult(source=str(idx_src), kind=SourceKind.LOCAL_FILE, video_path=idx_src, acquirer="local"),
+        metadata=meta_a,
+        perception=PerceptionResult(
+            source=str(idx_src), metadata=meta_a,
+            frames=[Frame(index=0, timestamp_seconds=1.0, path=idx_frame, scene_id=0, phash="0", reason="scene")],
+            scene_count=1, candidate_count=1, deduped_count=0, engine="uniform",
+        ),
+        transcript=Transcript(segments=[Segment(start=0.0, end=1.0, text="baseline short")], source="captions"),
+        work_dir=tmp_path,
+    )
+    # Pre-initialize index schema so base commit overhead stays minimal, while _maybe_describe_scenes bursts past cap.
+    idx_db = __import__("watch_skill.index.db", fromlist=["connect"])
+    idx_db.connect().close()
+    tight_cap = storage.collect_storage_inventory().total_bytes + 96_000
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", str(tight_cap))
+    config.reset_settings()
+    describe_called = False
+
+    def _huge_describe(conn, video_id):
+        nonlocal describe_called
+        describe_called = True
+        row = conn.execute("SELECT id FROM scenes WHERE video_id = ? LIMIT 1", (video_id,)).fetchone()
+        huge_desc = "DESCRIBE_OVERFLOW " * 12_000
+        idx_store.set_scene_description(conn, int(row["id"]), huge_desc)
+
+    monkeypatch.setattr(idx_store, "_maybe_describe_scenes", _huge_describe)
+    with pytest.raises(WatchSkillError) as aug_err:
+        idx_store.index_watch_result(res_aug, describe_scenes=True)
+    assert describe_called is True
+    assert aug_err.value.code == "storage.quota_exceeded"
+    vid_a = idx_store.get_video(str(idx_src))["id"]
+    c_chk = idx_db.connect()
+    try:
+        sc_rows = c_chk.execute("SELECT description FROM scenes WHERE video_id = ?", (vid_a,)).fetchall()
+        fts_desc = c_chk.execute("SELECT text FROM fts WHERE video_id = ? AND kind = 'description'", (vid_a,)).fetchall()
+    finally:
+        c_chk.close()
+    assert [r["description"] for r in sc_rows] == [None], f"description must roll back before commit: {sc_rows}"
+    assert fts_desc == [], "FTS description row must roll back atomically"
+
+    # 4. R5-A02 perception mid-extraction quota enforcement stops subsequent clusters & cleans temp frames.
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", str(storage.collect_storage_inventory().total_bytes + 30_000))
+    config.reset_settings()
+    perc_out = data_dir / "tmp" / "perc_mid_over" / "frames"
+    cluster_calls = 0
+
+    def _oversize_cluster(_ff, _vp, cluster, out_d: Path, cid: int, **_kw):
+        nonlocal cluster_calls
+        cluster_calls += 1
+        out_d.mkdir(parents=True, exist_ok=True)
+        for i, _t in enumerate(cluster):
+            (out_d / f"hybrid_{cid:03d}_{i:04d}.jpg").write_bytes(b"J" * 25_000)
+        return {}, []
+
+    monkeypatch.setattr(hybrid_mod, "_need_ffmpeg", lambda: "ffmpeg")
+    monkeypatch.setattr(hybrid_mod, "_extract_cluster", _oversize_cluster)
+    with storage.reserve_storage(estimated_bytes=16_000, minimum_bytes=1, purpose="perc_mid", tracked_paths=[perc_out.parent]) as p_lease:
+        with storage.storage_lease_scope(p_lease):
+            with pytest.raises(WatchSkillError) as perc_err:
+                hybrid_mod.extract_frames_at(
+                    idx_src, [1.0, 2.0, 3.0, 20.0, 21.0, 22.0, 40.0, 41.0, 42.0], perc_out, max_concurrent=1
+                )
+            assert perc_err.value.code == "storage.quota_exceeded"
+    assert 1 <= cluster_calls < 3, f"expected early abort across clusters, ran {cluster_calls}"
+    assert not list(perc_out.glob("*")) if perc_out.exists() else True
+
+
+def test_r5_fail_closed_read_lease_extension_and_reindex_consistency(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """R5-A03 & R5-A04: Fail-closed read-lease extension (never mutating self._refs on error),
+    paused live writer forces structured busy on concurrent readers, and active read leases block
+    frame directory replacement before _persist_frames mutates disk."""
+    import threading
+
+    from fastapi.testclient import TestClient
+    from PIL import Image as PILImage
+
+    from watch_skill import watch as watch_mod
+    from watch_skill.acquire import AcquireResult
+    from watch_skill.acquire.sources import SourceKind
+    from watch_skill.errors import WatchSkillError
+    from watch_skill.index import embeddings as emb_mod
+    from watch_skill.index import retrieval as ret_mod
+    from watch_skill.index import store as idx_store
+    from watch_skill.perceive.types import Frame, PerceptionResult, VideoMetadata
+    from watch_skill.surfaces.api.app import create_app
+    from watch_skill.surfaces.mcp import server as mcp_server
+    from watch_skill.transcribe.types import Segment, Transcript
+
+    data_dir = tmp_path / "r5_c9_data"
+    data_dir.mkdir()
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("WATCHSKILL_MIN_FREE_BYTES", "0")
+    monkeypatch.setenv("WATCHSKILL_DATA_MAX_BYTES", "0")
+    config.reset_settings()
+    monkeypatch.setattr(emb_mod, "embed_texts", lambda texts, **_kw: [[0.1] * 384 for _ in texts])
+
+    alias_src = tmp_path / "alias_source.mp4"
+    alias_src.write_bytes(b"ALIAS_VIDEO")
+    meta = VideoMetadata(duration_seconds=4.0, width=32, height=32, fps=10.0, codec="h264", has_audio=False, size_bytes=11)
+
+    old_img = tmp_path / "frame_old.jpg"
+    PILImage.new("RGB", (32, 32), (220, 20, 20)).save(old_img)
+    res_old = watch_mod.WatchResult(
+        acquisition=AcquireResult(source=str(alias_src), kind=SourceKind.LOCAL_FILE, video_path=alias_src, acquirer="local"),
+        metadata=meta,
+        perception=PerceptionResult(
+            source=str(alias_src), metadata=meta,
+            frames=[Frame(index=0, timestamp_seconds=1.0, path=old_img, scene_id=0, phash="0", reason="old")],
+            scene_count=1, candidate_count=1, deduped_count=0, engine="uniform",
+        ),
+        transcript=Transcript(segments=[Segment(start=0.0, end=1.0, text="old red frame alpha")], source="captions"),
+        work_dir=tmp_path,
+    )
+    vid = idx_store.index_watch_result(res_old, describe_scenes=False)
+
+    # 1. R5-A03 Inject disk persistence failure during ActiveReadLease.protect -> fail closed & keep _refs intact.
+    orig_write_atomic = storage._write_lease_atomic
+    fail_next = True
+
+    def _flaky_write_atomic(lease_path: Path, payload: dict):
+        if (
+            fail_next
+            and lease_path.name.startswith("read_")
+            and payload.get("purpose") == "alias_reader"
+            and len(payload.get("protected_refs", [])) > 1
+        ):
+            raise OSError("simulated atomic write failure on extend")
+        return orig_write_atomic(lease_path, payload)
+
+    monkeypatch.setattr(storage, "_write_lease_atomic", _flaky_write_atomic)
+    with storage.artifact_read_lease([str(alias_src)], purpose="alias_reader") as outer:
+        assert outer is not None
+        with pytest.raises(WatchSkillError) as ext_err:
+            ret_mod.get_moment(str(alias_src), 1.0)
+        assert ext_err.value.code == "storage.busy"
+        assert vid not in outer._refs, "self._refs must NOT update before persisted lease write succeeds"
+
+        # Retry once disk error clears -> extends cleanly & blocks forget_video(vid)!
+        fail_next = False
+        mom_ok = ret_mod.get_moment(str(alias_src), 1.0)
+        assert vid in outer._refs
+        assert Path(mom_ok.frames[0]["frame_path"]).is_file()
+        with pytest.raises(WatchSkillError) as fg_err:
+            idx_store.forget_video(vid)
+        assert fg_err.value.code == "storage.in_use"
+
+    # 2. R5-A04 Pause live writer AFTER _persist_frames swap & BEFORE DB commit; concurrent readers fail closed (storage.busy), zero torn frames.
+    new_img = tmp_path / "frame_new.jpg"
+    PILImage.new("RGB", (32, 32), (20, 20, 220)).save(new_img)
+    res_new = watch_mod.WatchResult(
+        acquisition=AcquireResult(source=str(alias_src), kind=SourceKind.LOCAL_FILE, video_path=alias_src, acquirer="local"),
+        metadata=meta,
+        perception=PerceptionResult(
+            source=str(alias_src), metadata=meta,
+            frames=[Frame(index=0, timestamp_seconds=1.0, path=new_img, scene_id=0, phash="1", reason="new")],
+            scene_count=1, candidate_count=1, deduped_count=0, engine="uniform",
+        ),
+        transcript=Transcript(segments=[Segment(start=0.0, end=1.0, text="new blue frame beta")], source="captions"),
+        work_dir=tmp_path,
+    )
+
+    swapped = threading.Event()
+    release_writer = threading.Event()
+    w_errs: list[BaseException] = []
+    orig_insert_vid = idx_store._insert_video
+
+    def _pause_mid_swap(conn, result, v_id, frames_dir):
+        if v_id == vid:
+            swapped.set()
+            assert release_writer.wait(timeout=10.0)
+        return orig_insert_vid(conn, result, v_id, frames_dir)
+
+    monkeypatch.setattr(idx_store, "_insert_video", _pause_mid_swap)
+
+    def _writer_fn():
+        try:
+            idx_store.index_watch_result(res_new, describe_scenes=False)
+        except BaseException as exc:
+            w_errs.append(exc)
+
+    t_w = threading.Thread(target=_writer_fn)
+    t_w.start()
+    assert swapped.wait(timeout=5.0)
+
+    # All readers hitting paused swap receive structured storage.busy (never reading missing old_img).
+    with pytest.raises(WatchSkillError) as gm_busy:
+        ret_mod.get_moment(vid, 1.0)
+    assert gm_busy.value.code == "storage.busy"
+    with pytest.raises(WatchSkillError) as ask_busy:
+        ret_mod.ask_video(vid, "frame")
+    assert ask_busy.value.code == "storage.busy"
+
+    mcp_busy = mcp_server.get_moment(vid, "1")
+    assert any("storage.busy" in str(getattr(c, "text", c)) for c in mcp_busy)
+
+    client = TestClient(create_app())
+    r_busy = client.get(f"/v1/videos/{vid}/moment", params={"timestamp": "1", "inline_frames": 1})
+    assert r_busy.status_code in {409, 503}
+    assert r_busy.json()["detail"]["error"] == "storage.busy"
+
+    release_writer.set()
+    t_w.join(timeout=10.0)
+    assert w_errs == []
+    monkeypatch.setattr(idx_store, "_insert_video", orig_insert_vid)
+
+    # 3. R5-A04 Active read lease holds vid FIRST -> concurrent re-index refuses BEFORE replacing frames/<vid>.
+    res_v3 = watch_mod.WatchResult(
+        acquisition=AcquireResult(source=str(alias_src), kind=SourceKind.LOCAL_FILE, video_path=alias_src, acquirer="local"),
+        metadata=meta,
+        perception=PerceptionResult(
+            source=str(alias_src), metadata=meta,
+            frames=[Frame(index=0, timestamp_seconds=1.0, path=old_img, scene_id=0, phash="2", reason="v3")],
+            scene_count=1, candidate_count=1, deduped_count=0, engine="uniform",
+        ),
+        transcript=Transcript(segments=[Segment(start=0.0, end=1.0, text="v3 gamma")], source="captions"),
+        work_dir=tmp_path,
+    )
+    committed_frame_bytes = (data_dir / "frames" / vid / "frame_new.jpg").read_bytes()
+    with storage.artifact_read_lease([vid], purpose="get_moment"):
+        with pytest.raises(WatchSkillError) as writer_blocked:
+            idx_store.index_watch_result(res_v3, describe_scenes=False)
+        assert writer_blocked.value.code == "storage.in_use"
+        assert (data_dir / "frames" / vid / "frame_new.jpg").read_bytes() == committed_frame_bytes
+        assert not (data_dir / "frames" / vid / "frame_old.jpg").exists()
+
+    # After reader releases lease, re-index succeeds cleanly.
+    idx_store.index_watch_result(res_v3, describe_scenes=False)
+    assert (data_dir / "frames" / vid / "frame_old.jpg").is_file()
+
+
+

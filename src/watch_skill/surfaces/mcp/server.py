@@ -136,7 +136,7 @@ def _maybe_ui(video_id: str) -> list[Any]:
 
 
 def _watch_response(video_id: str, result: Any, question: str | None) -> list[Any]:
-    from watch_skill.health.storage import artifact_read_lease
+    from watch_skill.health.storage import artifact_read_lease, require_consistent_reader_lease
     from watch_skill.report import render_report
 
     header = f"video_id: {video_id}\n"
@@ -149,6 +149,7 @@ def _watch_response(video_id: str, result: Any, question: str | None) -> list[An
     # Text first, always: it is the answer. The UI block is an enhancement a
     # client may ignore, never the thing the answer lives in.
     with artifact_read_lease(read_refs, purpose="mcp_watch_response"):
+        require_consistent_reader_lease(video_id, *read_refs)
         return [
             header + render_report(result),
             *_frame_images(frames),
@@ -218,7 +219,9 @@ async def watch_video(
 
     from watch_skill.health.storage import artifact_read_lease
 
-    with artifact_read_lease([source], purpose="mcp_watch_pipeline") as outer_watch_lease:
+    with artifact_read_lease(
+        [source], purpose="mcp_watch_pipeline", lease_kind="write_pipeline"
+    ) as outer_watch_lease:
         job = jobs.start_job(
             "watch",
             lambda progress: _run_watch(

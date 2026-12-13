@@ -38,13 +38,24 @@ def ffmpeg_pull(
     if lease is not None and max_bytes is not None:
         max_bytes = lease.reserve_budget_up_to(max_bytes, minimum_bytes=1)
 
-    base: list[str] = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y", "-i", url]
-    if duration_seconds is not None:
-        base += ["-t", f"{duration_seconds:.3f}"]
-    if max_bytes is not None and max_bytes > 0:
-        base += ["-fs", str(int(max_bytes))]
+    def _build_base(cap_bytes: int | None) -> list[str]:
+        cmd_base: list[str] = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y", "-i", url]
+        if duration_seconds is not None:
+            cmd_base += ["-t", f"{duration_seconds:.3f}"]
+        if cap_bytes is not None:
+            if int(cap_bytes) < 512:
+                raise WatchSkillError(
+                    f"remaining write quota ({int(cap_bytes)} B) is below minimum media container margin",
+                    code="storage.quota_exceeded",
+                    fix="run `watch-skill clean --all` or raise WATCHSKILL_DATA_MAX_BYTES",
+                )
+            # Leave conservative muxing/moov margin so FFmpeg's -fs cap does not overshoot quota.
+            margin = min(65_536, max(256, int(cap_bytes) // 16))
+            fs_cap = max(1, int(cap_bytes) - margin)
+            cmd_base += ["-fs", str(fs_cap)]
+        return cmd_base
 
-    copy_cmd = base + ["-c", "copy", "-movflags", "+faststart", str(dest)]
+    copy_cmd = _build_base(max_bytes) + ["-c", "copy", "-movflags", "+faststart", str(dest)]
     result = run_subprocess_with_storage_budget(
         copy_cmd,
         tracked_dir=dest.parent,
@@ -57,7 +68,7 @@ def ffmpeg_pull(
         print("[watch-skill] stream copy failed — transcoding…", file=sys.stderr)
         if lease is not None and max_bytes is not None:
             max_bytes = lease.reserve_budget_up_to(max_bytes, minimum_bytes=1)
-        transcode_cmd = base + ["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", str(dest)]
+        transcode_cmd = _build_base(max_bytes) + ["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", str(dest)]
         result = run_subprocess_with_storage_budget(
             transcode_cmd,
             tracked_dir=dest.parent,

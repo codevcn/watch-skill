@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from watch_skill.config import get_settings
+from watch_skill.errors import WatchSkillError
 from watch_skill.index import embeddings as emb
 from watch_skill.index.db import connect
 from watch_skill.watch import WatchResult
@@ -503,6 +504,7 @@ def index_watch_result(result: WatchResult, describe_scenes: bool = True) -> str
         protected_refs=protected,
     ) as idx_lease:
         from watch_skill.health.storage import (  # noqa: PLC0415
+            active_conflicting_read_leases,
             artifact_read_lease,
             protect_active_read_leases,
             video_mutation_lock,
@@ -517,36 +519,64 @@ def index_watch_result(result: WatchResult, describe_scenes: bool = True) -> str
                     conn.execute("SELECT 1 FROM videos WHERE id = ?", (video_id,)).fetchone()
                     is not None
                 )
-            protect_active_read_leases(video_id, result.acquisition.source)
-            with (
-                video_mutation_lock(video_id, timeout=30.0),
-                artifact_read_lease([*protected, video_id], purpose="index_swap_commit"),
-            ):
-                recover_frame_swap_journals(video_id=video_id)
-                swap_tx = uuid.uuid4().hex
-                frames_dir, displaced = _persist_frames(result, video_id, tx_id=swap_tx)
-                try:
-                    with conn:
-                        _insert_video(conn, result, video_id, frames_dir)
-                        items = _insert_derived(conn, result, video_id)
-                        _index_texts(conn, video_id, items)
-                        actual_db_delta = max(0, _index_db_disk_bytes() - pre_db_bytes)
-                        unflushed_est = max(0, est_db_wal_bytes - actual_db_delta)
-                        # Enforce post-write frame/DB headroom inside transaction before committing rows.
-                        idx_lease.renew(estimated_bytes=unflushed_est, tracked_override=False)
-                        set_meta(conn, f"frame_commit:{video_id}", swap_tx)
-                except BaseException:
-                    # The rows rolled back, so the frames must too. Without this the
-                    # database keeps the previous scene rows while their frame files
-                    # have already been replaced, and a committed frame_path resolves
-                    # to nothing.
-                    _rollback_frames(frames_dir, displaced, video_id=video_id)
-                    raise
-                _commit_frames(displaced, video_id=video_id)
+            protect_active_read_leases(
+                video_id, result.acquisition.source, lease_kinds=("write_pipeline",)
+            )
+            with video_mutation_lock(video_id, timeout=30.0):
+                frames_ref_name = (get_settings().data_dir / "frames" / video_id).name
+                conflicts = active_conflicting_read_leases(
+                    [video_id, result.acquisition.source, frames_ref_name]
+                )
+                if conflicts:
+                    raise WatchSkillError(
+                        f"cannot replace frames or index state for {video_id} while active read lease(s) hold it",
+                        code="storage.in_use",
+                        fix="wait for active ask_video/get_moment/viewer readers to complete and retry",
+                        details={
+                            "video_id": video_id,
+                            "leases": [c.get("purpose") or c.get("lease_id") for c in conflicts],
+                        },
+                    )
+                with artifact_read_lease(
+                    [*protected, video_id],
+                    purpose="index_swap_commit",
+                    lease_kind="write_pipeline",
+                ):
+                    recover_frame_swap_journals(video_id=video_id)
+                    swap_tx = uuid.uuid4().hex
+                    frames_dir, displaced = _persist_frames(result, video_id, tx_id=swap_tx)
+                    try:
+                        with conn:
+                            _insert_video(conn, result, video_id, frames_dir)
+                            items = _insert_derived(conn, result, video_id)
+                            _index_texts(conn, video_id, items)
+                            actual_db_delta = max(0, _index_db_disk_bytes() - pre_db_bytes)
+                            unflushed_est = max(0, est_db_wal_bytes - actual_db_delta)
+                            # Enforce post-write frame/DB headroom inside transaction before committing rows.
+                            idx_lease.renew(estimated_bytes=unflushed_est, tracked_override=False)
+                            set_meta(conn, f"frame_commit:{video_id}", swap_tx)
+                    except BaseException:
+                        # The rows rolled back, so the frames must too. Without this the
+                        # database keeps the previous scene rows while their frame files
+                        # have already been replaced, and a committed frame_path resolves
+                        # to nothing.
+                        _rollback_frames(frames_dir, displaced, video_id=video_id)
+                        raise
+                    _commit_frames(displaced, video_id=video_id)
                 if describe_scenes:
+                    pre_aug_db_bytes = _index_db_disk_bytes()
                     with conn:
                         _maybe_describe_scenes(conn, video_id)
-                    idx_lease.renew(estimated_bytes=0, tracked_override=False)
+                        desc_row = conn.execute(
+                            "SELECT COALESCE(SUM(LENGTH(CAST(description AS BLOB))), 0) "
+                            "FROM scenes WHERE video_id = ? AND description IS NOT NULL",
+                            (video_id,),
+                        ).fetchone()
+                        desc_bytes = int(desc_row[0]) if desc_row is not None else 0
+                        actual_aug_delta = max(0, _index_db_disk_bytes() - pre_aug_db_bytes)
+                        # Account conservatively for unflushed scene + FTS pages before commit.
+                        pending_aug_est = max(0, desc_bytes * 2 - actual_aug_delta)
+                        idx_lease.renew(estimated_bytes=pending_aug_est, tracked_override=False)
         finally:
             conn.close()
         _distill_notes_safely(video_id)

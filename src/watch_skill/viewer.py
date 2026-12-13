@@ -534,7 +534,10 @@ def render_viewer_html(video_id_or_source: str) -> tuple[str, str]:
     one renderer, so the shared artifact and the in-conversation view can
     never drift apart.
     """
-    from watch_skill.health.storage import artifact_read_lease  # noqa: PLC0415
+    from watch_skill.health.storage import (  # noqa: PLC0415
+        artifact_read_lease,
+        require_consistent_reader_lease,
+    )
 
     video = get_video(video_id_or_source)
     if video is None:
@@ -547,6 +550,7 @@ def render_viewer_html(video_id_or_source: str) -> tuple[str, str]:
     if video.get("frames_dir"):
         read_refs.append(Path(str(video["frames_dir"])).name)
     with artifact_read_lease(read_refs, purpose="viewer"):
+        require_consistent_reader_lease(video["id"], *read_refs)
         conn = connect()
         try:
             scenes = [dict(r) for r in conn.execute(

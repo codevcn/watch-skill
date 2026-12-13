@@ -53,16 +53,18 @@ _ACTIVE_READ_LEASES: ContextVar[tuple[Any, ...]] = ContextVar(
 )
 
 
-def protect_active_read_leases(*refs: str | None) -> None:
-    """Extend all open context read leases with newly resolved IDs/refs cleanly."""
+def protect_active_read_leases(
+    *refs: str | None,
+    lease_kinds: tuple[str, ...] | None = None,
+) -> None:
+    """Extend all open context read leases with newly resolved IDs/refs cleanly (fail-closed)."""
     clean_refs = [r for r in refs if isinstance(r, str) and r.strip()]
     if not clean_refs:
         return
     for lease in _ACTIVE_READ_LEASES.get():
-        try:
-            lease.protect(*clean_refs)
-        except Exception:  # noqa: BLE001
-            pass
+        if lease_kinds is not None and getattr(lease, "lease_kind", "read") not in lease_kinds:
+            continue
+        lease.protect(*clean_refs)
 
 
 @contextmanager
@@ -1547,7 +1549,12 @@ def run_subprocess_with_storage_budget(
     max_bytes: int | None,
     lease: StorageReservation | None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run an external process with locked pre-write reservation, live pipe draining, and tree kill."""
+    """Run an external process bounded by pre-launch caps, locked reservation, and live fallback.
+
+    Wait-free pre-launch checks + caller CLI size caps prevent compliant tools from
+    overshooting; the 10ms polling loop and ``_cleanup_tracked`` provide containment
+    and cleanup if a child crashes or ignores size flags.
+    """
     settings = get_settings()
     effective_max = max_bytes
     if lease is not None and (
@@ -1556,6 +1563,17 @@ def run_subprocess_with_storage_budget(
         granted = lease.reserve_budget_up_to(max_bytes, minimum_bytes=1)
         if granted is not None:
             effective_max = min(effective_max, granted) if effective_max is not None else granted
+
+    if effective_max is not None:
+        already_used = safe_dir_bytes(tracked_dir) if tracked_dir is not None and tracked_dir.exists() else 0
+        if effective_max <= 0 or already_used > effective_max:
+            raise WatchSkillError(
+                f"insufficient remaining storage quota ({effective_max} B, used {already_used} B) "
+                "before subprocess launch",
+                code="storage.quota_exceeded",
+                fix="run `watch-skill clean --all` or raise WATCHSKILL_DATA_MAX_BYTES",
+                details={"tracked_dir": str(tracked_dir) if tracked_dir else None, "bytes": already_used, "max_bytes": effective_max},
+            )
 
     popen_kwargs: dict[str, Any] = {
         "stdout": subprocess.PIPE,
@@ -1688,36 +1706,127 @@ def run_subprocess_with_storage_budget(
 
 
 class ActiveReadLease:
-    """Handle to an open read-protection lease allowing monotonic ref extension."""
+    """Handle to an open read-protection lease allowing fail-closed ref extension."""
 
-    def __init__(self, lease_path: Path, refs: list[str], ttl: float) -> None:
+    def __init__(
+        self,
+        lease_path: Path,
+        refs: list[str],
+        ttl: float,
+        *,
+        lease_id: str = "",
+        lease_kind: str = "read",
+    ) -> None:
         self._lease_path = lease_path
         self._refs = list(dict.fromkeys(r for r in refs if isinstance(r, str) and r.strip()))
         self._ttl = ttl
+        self.lease_id = lease_id
+        self.lease_kind = lease_kind
         self._lock = threading.Lock()
         self._released = False
 
     def protect(self, *more_refs: str | None) -> None:
-        added = [r for r in more_refs if isinstance(r, str) and r.strip() and r not in self._refs]
-        if not added or self._released:
+        clean_more = [r for r in more_refs if isinstance(r, str) and r.strip()]
+        if not clean_more:
             return
         with self._lock:
-            new_list = list(dict.fromkeys([*self._refs, *(r for r in more_refs if isinstance(r, str) and r.strip())]))
-            if new_list == self._refs or self._released or not self._lease_path.is_file():
-                self._refs = new_list
+            if self._released:
+                raise WatchSkillError(
+                    "cannot extend a released read lease",
+                    code="storage.busy",
+                    fix="open a fresh read lease and retry the read operation",
+                    details={"lease_id": self.lease_id},
+                )
+            new_list = list(dict.fromkeys([*self._refs, *clean_more]))
+            if new_list == self._refs and self._lease_path.is_file():
                 return
-            self._refs = new_list
             with storage_lock(timeout=10.0):
-                if not self._lease_path.is_file():
-                    return
-                payload = json.loads(self._lease_path.read_text(encoding="utf-8"))
-                merged = list(dict.fromkeys([*(payload.get("protected_refs") or []), *self._refs]))
+                if self._released or not self._lease_path.is_file():
+                    raise WatchSkillError(
+                        f"active read lease {self.lease_id or self._lease_path.name} missing or released before extension",
+                        code="storage.busy",
+                        fix="retry the read operation inside a fresh read lease",
+                        details={"lease_id": self.lease_id},
+                    )
+                try:
+                    payload = json.loads(self._lease_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise WatchSkillError(
+                        f"failed reading active read lease {self._lease_path.name}: {exc}",
+                        code="storage.busy",
+                        fix="retry once storage metadata is readable again",
+                        details={"lease_id": self.lease_id},
+                    ) from exc
+                merged = list(dict.fromkeys([*(payload.get("protected_refs") or []), *new_list]))
                 t_now = time.time()
                 payload["protected_refs"] = merged
                 payload["heartbeat"] = True
                 payload["heartbeat_at"] = t_now
                 payload["expires_at"] = t_now + self._ttl
-                _write_lease_atomic(self._lease_path, payload)
+                try:
+                    _write_lease_atomic(self._lease_path, payload)
+                except (OSError, ValueError) as exc:
+                    raise WatchSkillError(
+                        f"failed persisting extended read lease {self._lease_path.name}: {exc}",
+                        code="storage.busy",
+                        fix="check disk health/permissions in data_dir and retry",
+                        details={"lease_id": self.lease_id},
+                    ) from exc
+                # Mutate in-memory refs only AFTER disk persistence succeeded.
+                self._refs = new_list
+
+
+def _normalize_conflict_ref(ref: str) -> str:
+    clean = ref.strip()
+    return clean.lower() if sys.platform == "win32" and ("\\" in clean or "/" in clean or ":" in clean) else clean
+
+
+def active_conflicting_read_leases(
+    refs: tuple[str, ...] | list[str],
+    *,
+    data_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return active non-writer read leases protecting any ref in ``refs`` (fail-closed on unreadable state)."""
+    target_refs = {_normalize_conflict_ref(r) for r in refs if isinstance(r, str) and r.strip()}
+    if not target_refs:
+        return []
+    with storage_lock(timeout=10.0):
+        leases, read_ok, errors = _read_active_leases_checked(data_dir, reap_stale=True)
+    if not read_ok:
+        return [{"lease_id": "__unreadable__", "purpose": "lease_dir_unreadable", "errors": errors}]
+    conflicts: list[dict[str, Any]] = []
+    for lease in leases:
+        lease_id = str(lease.get("lease_id") or Path(str(lease.get("_path") or "")).stem)
+        if not lease_id.startswith("read_"):
+            continue
+        if str(lease.get("lease_kind") or "read") == "write_pipeline":
+            continue
+        held = {
+            _normalize_conflict_ref(r)
+            for r in (lease.get("protected_refs") or [])
+            if isinstance(r, str) and r.strip()
+        }
+        if target_refs & held:
+            conflicts.append(lease)
+    return conflicts
+
+
+def require_consistent_reader_lease(video_id: str, *more_refs: str | None) -> None:
+    """Guard readers against live frame/DB swaps and persist read-lease protection atomically.
+
+    Takes the non-blocking ``try_video_mutation_lock`` first; if a writer currently
+    holds the swap lock, fails closed with ``storage.busy``. While holding the lock,
+    persists any open context read leases on disk so subsequent writers observe them.
+    """
+    with try_video_mutation_lock(video_id) as got_lock:
+        if not got_lock:
+            raise WatchSkillError(
+                f"video {video_id} is currently committing a frame/index swap",
+                code="storage.busy",
+                fix="wait for the active watch/index operation to finish and retry",
+                details={"video_id": video_id},
+            )
+        protect_active_read_leases(video_id, *more_refs, lease_kinds=("read",))
 
 
 @contextmanager
@@ -1726,6 +1835,7 @@ def artifact_read_lease(
     *,
     purpose: str = "read",
     ttl_seconds: float = _DEFAULT_LEASE_TTL,
+    lease_kind: str = "read",
 ) -> Iterator[ActiveReadLease | None]:
     """Hold a fail-closed active-PID protection lease while reading artifacts."""
     refs = [r for r in protected_refs if isinstance(r, str) and r.strip()]
@@ -1742,27 +1852,37 @@ def artifact_read_lease(
         )
     settings.data_dir.mkdir(parents=True, exist_ok=True)
 
+    kind = lease_kind if lease_kind in {"read", "write_pipeline"} else "read"
     lease_id = f"read_{uuid.uuid4().hex[:12]}"
     lease_path = _leases_dir(settings.data_dir) / f"{lease_id}.json"
     stop_ev = threading.Event()
     ttl = max(1.0, float(ttl_seconds))
     now = time.time()
-    handle = ActiveReadLease(lease_path, refs, ttl)
+    handle = ActiveReadLease(lease_path, refs, ttl, lease_id=lease_id, lease_kind=kind)
     with storage_lock(timeout=10.0):
-        _write_lease_atomic(
-            lease_path,
-            {
-                "lease_id": lease_id,
-                "pid": os.getpid(),
-                "purpose": purpose,
-                "reserved_bytes": 0,
-                "protected_refs": handle._refs,
-                "heartbeat": True,
-                "heartbeat_at": now,
-                "created_at": now,
-                "expires_at": now + ttl,
-            },
-        )
+        try:
+            _write_lease_atomic(
+                lease_path,
+                {
+                    "lease_id": lease_id,
+                    "lease_kind": kind,
+                    "pid": os.getpid(),
+                    "purpose": purpose,
+                    "reserved_bytes": 0,
+                    "protected_refs": handle._refs,
+                    "heartbeat": True,
+                    "heartbeat_at": now,
+                    "created_at": now,
+                    "expires_at": now + ttl,
+                },
+            )
+        except OSError as exc:
+            raise WatchSkillError(
+                f"failed writing read lease {lease_path.name}: {exc}",
+                code="storage.busy",
+                fix="check disk health/permissions in data_dir and retry",
+                details={"lease_id": lease_id},
+            ) from exc
 
     def _keepalive() -> None:
         interval = max(0.1, min(30.0, ttl / 3.0))

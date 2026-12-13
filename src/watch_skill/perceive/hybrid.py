@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from watch_skill.errors import PerceptionError
+from watch_skill.errors import PerceptionError, WatchSkillError
 from watch_skill.health.binaries import require_binary
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -174,13 +174,58 @@ def _terminate_process(proc: subprocess.Popen[str]) -> None:
             pass
 
 
+def _resolve_active_quota_lease() -> Any | None:
+    """Return active storage lease only when bounded quota/free-space rules apply."""
+    from watch_skill.config import get_settings  # noqa: PLC0415
+    from watch_skill.health.storage import active_storage_lease  # noqa: PLC0415
+
+    settings = get_settings()
+    if settings.data_max_bytes <= 0 and settings.min_free_bytes <= 0:
+        return None
+    return active_storage_lease()
+
+
+def _enforce_perception_headroom(
+    lease: Any | None,
+    monitored_dir: Path | None,
+    quota_tripped: threading.Event | None = None,
+) -> None:
+    """Fail fast on quota overrun during perception without touching uncapped runs."""
+    if quota_tripped is not None and quota_tripped.is_set():
+        raise WatchSkillError(
+            "perception temporary writes aborted after storage quota overrun",
+            code="storage.quota_exceeded",
+            fix="run `watch-skill clean --all` or raise WATCHSKILL_DATA_MAX_BYTES",
+        )
+    if lease is None:
+        return
+    from watch_skill.health.storage import safe_dir_bytes  # noqa: PLC0415
+
+    cur_bytes = (
+        sum(safe_dir_bytes(p) for p in lease._tracked_paths)
+        if getattr(lease, "_tracked_paths", None)
+        else (safe_dir_bytes(monitored_dir) if monitored_dir is not None and monitored_dir.exists() else 0)
+    )
+    if cur_bytes > lease.tracked_ceiling:
+        try:
+            lease.reserve_ahead(max(1, cur_bytes - lease.tracked_ceiling))
+        except WatchSkillError:
+            if quota_tripped is not None:
+                quota_tripped.set()
+            raise
+
+
 def _run_ffmpeg(
     cmd: list[str],
     *,
     timeout: float,
     cancel_event: threading.Event | None,
     is_cancelled: Callable[[], bool] | None = None,
+    storage_lease: Any | None = None,
+    monitored_dir: Path | None = None,
+    quota_tripped: threading.Event | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    _enforce_perception_headroom(storage_lease, monitored_dir, quota_tripped)
     if _is_cancelled(cancel_event, is_cancelled):
         raise PerceptionError(
             "frame extraction cancelled before launch",
@@ -239,6 +284,7 @@ def _run_ffmpeg(
     deadline = time.monotonic() + max(0.1, float(timeout))
     try:
         while proc.poll() is None:
+            _enforce_perception_headroom(storage_lease, monitored_dir, quota_tripped)
             if _is_cancelled(cancel_event, is_cancelled):
                 _terminate_process(proc)
                 raise PerceptionError(
@@ -253,6 +299,7 @@ def _run_ffmpeg(
                 cancel_event.wait(0.05)
             else:
                 time.sleep(0.05)
+        _enforce_perception_headroom(storage_lease, monitored_dir, quota_tripped)
         if _is_cancelled(cancel_event, is_cancelled):
             raise PerceptionError(
                 "frame extraction cancelled during FFmpeg decode",
@@ -285,8 +332,11 @@ def _extract_sparse_one(
     cancel_event: threading.Event | None,
     is_cancelled: Callable[[], bool] | None = None,
     use_input_seek: bool = True,
+    storage_lease: Any | None = None,
+    quota_tripped: threading.Event | None = None,
 ) -> ExtractedFrame:
     dest.parent.mkdir(parents=True, exist_ok=True)
+    _enforce_perception_headroom(storage_lease, dest.parent, quota_tripped)
     vf = f"{scale_filter(width)},showinfo"
     if use_input_seek and target_rel > 0.0:
         cmd = [
@@ -340,7 +390,15 @@ def _extract_sparse_one(
         ]
 
     try:
-        proc = _run_ffmpeg(cmd, timeout=timeout, cancel_event=cancel_event, is_cancelled=is_cancelled)
+        proc = _run_ffmpeg(
+            cmd,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            is_cancelled=is_cancelled,
+            storage_lease=storage_lease,
+            monitored_dir=dest.parent,
+            quota_tripped=quota_tripped,
+        )
     except TimeoutError as exc:
         _safe_unlink(dest)
         return ExtractedFrame(
@@ -387,6 +445,8 @@ def _extract_sparse_one(
             cancel_event=cancel_event,
             is_cancelled=is_cancelled,
             use_input_seek=False,
+            storage_lease=storage_lease,
+            quota_tripped=quota_tripped,
         )
 
     if not _is_cancelled(cancel_event, is_cancelled) and not use_input_seek and target_rel > 0.0:
@@ -412,7 +472,13 @@ def _extract_sparse_one(
                 str(tail_dir / "%06d.jpg"),
             ]
             tail_proc = _run_ffmpeg(
-                tail_cmd, timeout=timeout, cancel_event=cancel_event, is_cancelled=is_cancelled
+                tail_cmd,
+                timeout=timeout,
+                cancel_event=cancel_event,
+                is_cancelled=is_cancelled,
+                storage_lease=storage_lease,
+                monitored_dir=dest.parent,
+                quota_tripped=quota_tripped,
             )
             tail_pts = _parse_showinfo_pts(tail_proc.stderr)
             if tail_proc.returncode == 0 and tail_pts:
@@ -464,8 +530,11 @@ def _extract_cluster(
     cancel_event: threading.Event | None,
     is_cancelled: Callable[[], bool] | None = None,
     allow_noseek_retry: bool = True,
+    storage_lease: Any | None = None,
+    quota_tripped: threading.Event | None = None,
 ) -> tuple[dict[float, ExtractedFrame], list[float]]:
     """Decode one time window once and extract all requested targets in cluster."""
+    _enforce_perception_headroom(storage_lease, out_dir, quota_tripped)
     stage_dir = out_dir / f".hybrid_stage_{os.getpid()}_{cluster_id}"
     stage_dir.mkdir(parents=True, exist_ok=True)
     results: dict[float, ExtractedFrame] = {}
@@ -504,7 +573,15 @@ def _extract_cluster(
         ]
 
         try:
-            proc = _run_ffmpeg(cmd, timeout=timeout, cancel_event=cancel_event, is_cancelled=is_cancelled)
+            proc = _run_ffmpeg(
+                cmd,
+                timeout=timeout,
+                cancel_event=cancel_event,
+                is_cancelled=is_cancelled,
+                storage_lease=storage_lease,
+                monitored_dir=out_dir,
+                quota_tripped=quota_tripped,
+            )
         except (TimeoutError, PerceptionError) as exc:
             err = str(exc)
             for t_rel in cluster:
@@ -532,6 +609,8 @@ def _extract_cluster(
                     cancel_event=cancel_event,
                     is_cancelled=is_cancelled,
                     allow_noseek_retry=False,
+                    storage_lease=storage_lease,
+                    quota_tripped=quota_tripped,
                 )
             detail = (proc.stderr or "").strip().splitlines()
             err = detail[-1] if detail else f"ffmpeg cluster exit {proc.returncode}"
@@ -605,6 +684,63 @@ def extract_frames_at(
     ffmpeg = _need_ffmpeg()
     out_dir.mkdir(parents=True, exist_ok=True)
     workers = max(1, min(4, int(max_concurrent)))
+    storage_lease = _resolve_active_quota_lease()
+    quota_tripped = threading.Event() if storage_lease is not None else None
+    before_entries = (
+        {p.name for p in out_dir.iterdir()}
+        if storage_lease is not None and out_dir.is_dir()
+        else set()
+    )
+
+    try:
+        return _extract_frames_at_body(
+            req_pairs=req_pairs,
+            targets=targets,
+            ffmpeg=ffmpeg,
+            video_path=video_path,
+            out_dir=out_dir,
+            width=width,
+            start_time_seconds=start_time_seconds,
+            workers=workers,
+            timeout_per_job_seconds=timeout_per_job_seconds,
+            cancel_event=cancel_event,
+            is_cancelled=is_cancelled,
+            cluster_gap_seconds=cluster_gap_seconds,
+            min_cluster_size=min_cluster_size,
+            max_cluster_span_seconds=max_cluster_span_seconds,
+            max_cluster_targets=max_cluster_targets,
+            storage_lease=storage_lease,
+            quota_tripped=quota_tripped,
+        )
+    except WatchSkillError:
+        if storage_lease is not None:
+            from watch_skill.health.storage import rollback_new_children  # noqa: PLC0415
+
+            rollback_new_children(out_dir, before_entries)
+        raise
+
+
+def _extract_frames_at_body(
+    *,
+    req_pairs: list[tuple[float, float]],
+    targets: list[float],
+    ffmpeg: str,
+    video_path: Path,
+    out_dir: Path,
+    width: int,
+    start_time_seconds: float,
+    workers: int,
+    timeout_per_job_seconds: float,
+    cancel_event: threading.Event | None,
+    is_cancelled: Callable[[], bool] | None,
+    cluster_gap_seconds: float,
+    min_cluster_size: int,
+    max_cluster_span_seconds: float,
+    max_cluster_targets: int,
+    storage_lease: Any | None,
+    quota_tripped: threading.Event | None,
+) -> list[ExtractedFrame]:
+    _enforce_perception_headroom(storage_lease, out_dir, quota_tripped)
 
     clusters = _plan_clusters(
         targets,
@@ -627,6 +763,7 @@ def extract_frames_at(
     if grouped_clusters:
         if len(grouped_clusters) == 1 or workers == 1:
             for cid, cluster in grouped_clusters:
+                _enforce_perception_headroom(storage_lease, out_dir, quota_tripped)
                 res_map, missing = _extract_cluster(
                     ffmpeg,
                     video_path,
@@ -638,7 +775,10 @@ def extract_frames_at(
                     timeout=timeout_per_job_seconds,
                     cancel_event=cancel_event,
                     is_cancelled=is_cancelled,
+                    storage_lease=storage_lease,
+                    quota_tripped=quota_tripped,
                 )
+                _enforce_perception_headroom(storage_lease, out_dir, quota_tripped)
                 by_clamped.update(res_map)
                 missing_targets.extend(missing)
         else:
@@ -656,11 +796,14 @@ def extract_frames_at(
                         timeout=timeout_per_job_seconds,
                         cancel_event=cancel_event,
                         is_cancelled=is_cancelled,
+                        storage_lease=storage_lease,
+                        quota_tripped=quota_tripped,
                     ): cid
                     for cid, cluster in grouped_clusters
                 }
                 for fut in as_completed(futs):
                     res_map, missing = fut.result()
+                    _enforce_perception_headroom(storage_lease, out_dir, quota_tripped)
                     by_clamped.update(res_map)
                     missing_targets.extend(missing)
 
@@ -700,6 +843,7 @@ def extract_frames_at(
                 )
         elif len(sparse_targets) == 1 or workers == 1:
             for idx, t_rel in enumerate(sparse_targets):
+                _enforce_perception_headroom(storage_lease, out_dir, quota_tripped)
                 dest = out_dir / f"sparse_{idx:04d}.jpg"
                 by_clamped[t_rel] = _extract_sparse_one(
                     ffmpeg,
@@ -711,7 +855,10 @@ def extract_frames_at(
                     timeout=timeout_per_job_seconds,
                     cancel_event=cancel_event,
                     is_cancelled=is_cancelled,
+                    storage_lease=storage_lease,
+                    quota_tripped=quota_tripped,
                 )
+                _enforce_perception_headroom(storage_lease, out_dir, quota_tripped)
         else:
             with ThreadPoolExecutor(max_workers=min(workers, len(sparse_targets))) as pool:
                 futs = {
@@ -726,11 +873,14 @@ def extract_frames_at(
                         timeout=timeout_per_job_seconds,
                         cancel_event=cancel_event,
                         is_cancelled=is_cancelled,
+                        storage_lease=storage_lease,
+                        quota_tripped=quota_tripped,
                     ): t_rel
                     for idx, t_rel in enumerate(sparse_targets)
                 }
                 for fut in as_completed(futs):
                     frame_res = fut.result()
+                    _enforce_perception_headroom(storage_lease, out_dir, quota_tripped)
                     by_clamped[frame_res.requested_seconds] = frame_res
 
     out: list[ExtractedFrame] = []

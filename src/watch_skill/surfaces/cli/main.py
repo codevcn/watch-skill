@@ -213,7 +213,7 @@ def watch(
 
     try:
         start_seconds, end_seconds, cues = parse_watch_times(start, end, timestamps)
-        with artifact_read_lease([source], purpose="cli_watch_frames"):
+        with artifact_read_lease([source], purpose="cli_watch_frames", lease_kind="write_pipeline"):
             result = watch_and_index(
                 source,
                 start_seconds=start_seconds,

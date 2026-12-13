@@ -364,7 +364,7 @@ def ask_video(
     """
     from watch_skill.health.storage import (  # noqa: PLC0415
         artifact_read_lease,
-        protect_active_read_leases,
+        require_consistent_reader_lease,
     )
     from watch_skill.index.store import require_current
 
@@ -382,7 +382,7 @@ def ask_video(
     if video.get("frames_dir"):
         read_refs.append(Path(str(video["frames_dir"])).name)
     with artifact_read_lease(read_refs, purpose="ask_video_retrieval"):
-        protect_active_read_leases(*read_refs)
+        require_consistent_reader_lease(video["id"], *read_refs)
         hits = hybrid_search(question, video_id=video["id"], k=k)
         conn = connect()
         try:
@@ -423,7 +423,7 @@ def get_moment(
     """Dense context around one moment: nearby frames, transcript, OCR."""
     from watch_skill.health.storage import (  # noqa: PLC0415
         artifact_read_lease,
-        protect_active_read_leases,
+        require_consistent_reader_lease,
     )
     from watch_skill.index.store import require_current
     from watch_skill.perceive.budget import validate_max_frames
@@ -445,7 +445,7 @@ def get_moment(
         read_refs.append(Path(str(video["frames_dir"])).name)
     lo, hi = timestamp - window / 2, timestamp + window / 2
     with artifact_read_lease(read_refs, purpose="get_moment"):
-        protect_active_read_leases(*read_refs)
+        require_consistent_reader_lease(video["id"], *read_refs)
         conn = connect()
         try:
             frames = conn.execute(
