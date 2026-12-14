@@ -244,3 +244,22 @@ def test_r4_packaging_windows_model_enabled_and_two_scenarios() -> None:
     assert "Scenario 2: Upgrade from Legacy v1.5.14" in wf_text
     assert "sqlite3" in wf_text or "PRAGMA integrity_check" in wf_text
     assert (REPO / "scripts" / "verify_frozen_e2e.py").is_file()
+
+
+def test_r5_packaging_windows_uses_v1514_legacy_schema_and_frozen_semantic_assert() -> None:
+    """R5-A06: Scenario 2 must seed authentic v1.5.14 SQL schemas (never candidate connect())
+    and verify_frozen_e2e.py must assert real frozen semantic embeddings and zero-FTS-overlap retrieval."""
+    wf_text = (REPO / ".github" / "workflows" / "packaging-windows.yml").read_text(encoding="utf-8")
+    e2e_text = (REPO / "scripts" / "verify_frozen_e2e.py").read_text(encoding="utf-8")
+
+    assert "from watch_skill.index.db import connect" not in wf_text
+    assert "legacy_v1514_index.sql" in wf_text
+    assert "legacy_v1514_jobs.sql" in wf_text
+    assert "SELECT MAX(version) FROM schema_version" in wf_text
+    assert (REPO / "tests" / "fixtures" / "legacy_v1514_index.sql").is_file()
+    assert (REPO / "tests" / "fixtures" / "legacy_v1514_jobs.sql").is_file()
+
+    assert "FROM embeddings WHERE video_id" in e2e_text
+    assert "fts_overlap == 0" in e2e_text
+    assert "search_semantic" in e2e_text
+    assert "semantic_hits_count" in e2e_text

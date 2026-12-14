@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -250,6 +251,38 @@ def run_frozen_e2e(
             w in " ".join(ocr_texts).upper() for w in ("CHECKOUT", "ERROR", "502", "125", "PAGE")
         ), f"RapidOCR failed to recognize text fixture offline: {ocr_texts}"
 
+        # Assert frozen binary persisted real semantic embeddings and prove zero FTS overlap query.
+        semantic_query = "payment billing malfunction"
+        ro_db = sqlite3.connect(f"file:{(data_dir / 'index.db').as_posix()}?mode=ro", uri=True)
+        try:
+            ro_db.row_factory = sqlite3.Row
+            emb_rows = ro_db.execute(
+                "SELECT id, kind, dim, LENGTH(vector) AS blen, text FROM embeddings WHERE video_id = ?",
+                (vid,),
+            ).fetchall()
+            assert len(emb_rows) >= 2, (
+                f"Frozen watch failed to persist semantic embeddings for {vid}: got {len(emb_rows)}"
+            )
+            assert all(int(r["dim"]) == 384 and int(r["blen"]) in (384 * 2, 384 * 4) for r in emb_rows), (
+                f"Unexpected frozen embedding vector dimensions/byte lengths: {[dict(r) for r in emb_rows[:4]]}"
+            )
+            meta_row = ro_db.execute("SELECT value FROM meta WHERE key = 'embedding_model'").fetchone()
+            assert meta_row is not None and meta_row["value"].strip(), "missing embedding_model in index meta"
+            fts_overlap = ro_db.execute(
+                "SELECT COUNT(*) FROM fts WHERE video_id = ? AND fts MATCH ?",
+                (vid, 'text_norm:"payment" OR text_norm:"billing" OR text_norm:"malfunction"'),
+            ).fetchone()[0]
+            assert fts_overlap == 0, f"expected zero FTS keyword overlap for {semantic_query!r}, got {fts_overlap}"
+            embeddings_meta = {
+                "embeddings_count": len(emb_rows),
+                "embedding_dim": int(emb_rows[0]["dim"]),
+                "embedding_model": meta_row["value"],
+                "semantic_query": semantic_query,
+                "semantic_fts_matches": int(fts_overlap),
+            }
+        finally:
+            ro_db.close()
+
         cli_results: dict[str, Any] = {}
         for name, cmd_args in (
             ("info", ["info", vid, "--json"]),
@@ -257,11 +290,21 @@ def run_frozen_e2e(
             ("summarize", ["summarize", vid, "--json"]),
             ("ask", ["ask", vid, "What error code or checkout total appears?", "--json"]),
             ("moment", ["moment", vid, "4", "--max-frames", "2", "--json"]),
+            ("search_semantic", ["search", semantic_query, "--json"]),
         ):
             raw = subprocess.check_output([str(exe), *cmd_args], cwd=td, env=env, text=True, timeout=180)
             payload = json.loads(raw)
             assert payload["ok"] is True, f"frozen CLI {name} failed: {payload}"
-            cli_results[name] = {"wire_bytes": len(raw.encode("utf-8"))}
+            extra: dict[str, Any] = {"wire_bytes": len(raw.encode("utf-8"))}
+            if name == "search_semantic":
+                groups = (payload.get("data") or {}).get("items") or []
+                vid_groups = [g for g in groups if (g.get("video") or {}).get("id") == vid]
+                assert vid_groups and vid_groups[0].get("hits"), (
+                    f"Frozen CLI semantic search with 0 FTS overlap returned no hits for {vid}: {payload}"
+                )
+                extra["semantic_hits_count"] = len(vid_groups[0]["hits"])
+                extra["semantic_top_score"] = round(float(vid_groups[0]["hits"][0]["score"]), 4)
+            cli_results[name] = extra
 
         mcp_res = asyncio.run(_verify_mcp_stdio(exe, env, vid))
 
@@ -303,11 +346,28 @@ def run_frozen_e2e(
                     with urllib.request.urlopen(req, timeout=20) as r4:
                         assert r4.status == 200
                         ask_body = json.loads(r4.read().decode("utf-8"))
+                    sem_req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/v1/ask",
+                        data=json.dumps({"video": vid, "question": semantic_query}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(sem_req, timeout=20) as r5:
+                        assert r5.status == 200
+                        sem_body = json.loads(r5.read().decode("utf-8"))
+                    sem_hits = sem_body.get("hits", [])
+                    assert sem_hits and all(h.get("video_id") == vid for h in sem_hits), (
+                        f"Frozen REST pure-semantic /v1/ask returned no hits for {semantic_query!r}: {sem_body}"
+                    )
+                    sem_top = float(sem_hits[0].get("score", 0.0))
+                    assert sem_top > 0.1, f"Frozen REST semantic score too low ({sem_top}): {sem_hits}"
                     rest_res = {
                         "health": health_body,
                         "openapi_paths_count": len(openapi_body.get("paths", {})),
                         "moment_inline_b64_len": len(mom_body["frames"][0]["base64"]),
                         "ask_hits_count": len(ask_body.get("hits", [])),
+                        "semantic_hits_count": len(sem_hits),
+                        "semantic_top_score": round(sem_top, 4),
                     }
                     break
                 except Exception:
@@ -325,6 +385,7 @@ def run_frozen_e2e(
             "provision_info": provision_info,
             "transcript_lines": len(tr_texts),
             "ocr_lines": len(ocr_texts),
+            "semantic": embeddings_meta,
             "cli_results": cli_results,
             "mcp": mcp_res,
             "rest": rest_res,

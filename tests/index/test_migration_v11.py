@@ -149,3 +149,62 @@ def test_v1514_jobs_upgrades_settling_legacy_live_rows_idempotently(tmp_path: Pa
         assert conn2.execute("SELECT state FROM jobs WHERE job_id = 'job-watch-ok'").fetchone()["state"] == "queued"
     finally:
         conn2.close()
+
+
+def test_v1514_sql_fixtures_upgrade_cleanly_from_pure_sqlite3(tmp_path: Path, monkeypatch) -> None:
+    """Seed index.db and jobs.db strictly via pure sqlite3 from checked-in v1.5.14 SQL snapshots."""
+    from watch_skill import config
+
+    fixtures_dir = Path(__file__).resolve().parents[1] / "fixtures"
+    frames_dir = (tmp_path / "frames" / "sentinel_vid").resolve()
+    frames_dir.mkdir(parents=True)
+    (frames_dir / "f0.jpg").write_bytes(b"frame-sentinel-jpg")
+
+    idx_sql = (fixtures_dir / "legacy_v1514_index.sql").read_text(encoding="utf-8").replace(
+        "__SENTINEL_FRAMES_DIR__", frames_dir.as_posix()
+    )
+    jobs_sql = (fixtures_dir / "legacy_v1514_jobs.sql").read_text(encoding="utf-8")
+
+    idx_path = tmp_path / "index.db"
+    jobs_path = tmp_path / "jobs.db"
+
+    raw_idx = sqlite3.connect(str(idx_path))
+    raw_idx.executescript(idx_sql)
+    assert raw_idx.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 10
+    pre_cols = {r[1] for r in raw_idx.execute("PRAGMA table_info(videos)").fetchall()}
+    assert pre_cols.isdisjoint({"fps", "codec", "coverage_json", "index_generation"})
+    raw_idx.close()
+
+    raw_jobs = sqlite3.connect(str(jobs_path))
+    raw_jobs.executescript(jobs_sql)
+    assert raw_jobs.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 1
+    raw_jobs.close()
+
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(tmp_path))
+    config.reset_settings()
+
+    upgraded_idx = connect_index()
+    try:
+        assert index_schema_version(upgraded_idx) == len(INDEX_MIGRATIONS) == 13
+        assert upgraded_idx.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert upgraded_idx.execute("PRAGMA foreign_key_check").fetchall() == []
+        post_cols = {r["name"] for r in upgraded_idx.execute("PRAGMA table_info(videos)").fetchall()}
+        assert {"fps", "codec", "coverage_json", "index_generation"}.issubset(post_cols)
+        triggers = {
+            r["name"]
+            for r in upgraded_idx.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
+        }
+        assert {"trg_videos_au_gen", "trg_segments_ai_gen", "trg_scenes_ai_gen"}.issubset(triggers)
+        assert upgraded_idx.execute("SELECT title FROM videos WHERE id='sentinel_vid'").fetchone()["title"] == "Legacy Sentinel Video"
+        assert upgraded_idx.execute("SELECT COUNT(*) FROM ocr_blocks WHERE video_id='sentinel_vid'").fetchone()[0] == 1
+    finally:
+        upgraded_idx.close()
+
+    upgraded_jobs = connect_jobs()
+    try:
+        assert job_schema_version(upgraded_jobs) == len(JOB_MIGRATIONS) == 2
+        row_q = upgraded_jobs.execute("SELECT state, error_json FROM jobs WHERE job_id='job-live-q'").fetchone()
+        assert row_q["state"] == "failed" and "jobs.legacy_removed" in row_q["error_json"]
+        assert upgraded_jobs.execute("SELECT state FROM jobs WHERE job_id='job-watch-ok'").fetchone()["state"] == "queued"
+    finally:
+        upgraded_jobs.close()

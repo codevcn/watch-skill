@@ -28,7 +28,7 @@ jobs:
         run: uv sync --extra all --group dev
 
       - name: Run packaging, unit, bootstrap, contract, MCP, REST, and update tests
-        run: uv run pytest tests/test_sdist_contents.py tests/surfaces/test_cli_config.py tests/surfaces/test_cli_moment.py tests/surfaces/test_cli_json_contract.py tests/surfaces/test_cli_update.py tests/surfaces/test_mcp_server.py tests/surfaces/test_api.py tests/health/test_ffmpeg_bootstrap.py tests/health/test_agents_setup.py tests/test_update.py
+        run: uv run pytest tests/test_sdist_contents.py tests/index/test_migration_v11.py tests/surfaces/test_cli_config.py tests/surfaces/test_cli_moment.py tests/surfaces/test_cli_json_contract.py tests/surfaces/test_cli_update.py tests/surfaces/test_mcp_server.py tests/surfaces/test_api.py tests/health/test_ffmpeg_bootstrap.py tests/health/test_agents_setup.py tests/test_update.py
 
       - name: Install PyInstaller and Inno Setup
         shell: pwsh
@@ -129,29 +129,42 @@ jobs:
           "frame-sentinel-jpg" | Set-Content "$sentinelFrames\f0.jpg" -NoNewline
 
           $env:PYTHONUTF8 = "1"
-          uv run python -c @"
+          # Seed real v1.5.14 index.db (v10) and jobs.db (v1) strictly via pure sqlite3 without candidate connect().
+          @'
           import os, sqlite3
           from pathlib import Path
-          from watch_skill.config import reset_settings
-          from watch_skill.index.db import connect
 
           data_dir = Path(os.environ['USERPROFILE']) / '.watch-skill'
-          os.environ['WATCHSKILL_DATA_DIR'] = str(data_dir)
-          reset_settings()
-          conn = connect()
-          with conn:
-              conn.execute(
-                  'INSERT INTO videos (id, source, title, duration_seconds, frames_dir) VALUES (?, ?, ?, ?, ?)',
-                  ('sentinel_vid', 'C:/legacy/sentinel.mp4', 'Legacy Sentinel Video', 12.5, str(data_dir / 'frames' / 'sentinel_vid')),
-              )
-          conn.close()
-          ro = sqlite3.connect(f'file:{(data_dir / "index.db").as_posix()}?mode=ro', uri=True)
-          chk = ro.execute('PRAGMA integrity_check').fetchone()[0]
-          cnt = ro.execute("SELECT COUNT(*) FROM videos WHERE id='sentinel_vid'").fetchone()[0]
-          ro.close()
-          assert chk == 'ok' and cnt == 1, f'pre-upgrade DB seed check failed: {chk}, {cnt}'
-          "@
-          if ($LASTEXITCODE -ne 0) { throw "Failed seeding valid legacy SQLite index.db" }
+          frames_dir = (data_dir / 'frames' / 'sentinel_vid').resolve().as_posix()
+          idx_sql = Path('tests/fixtures/legacy_v1514_index.sql').read_text(encoding='utf-8').replace('__SENTINEL_FRAMES_DIR__', frames_dir)
+          jobs_sql = Path('tests/fixtures/legacy_v1514_jobs.sql').read_text(encoding='utf-8')
+
+          idx_db = data_dir / 'index.db'
+          jobs_db = data_dir / 'jobs.db'
+          idx_db.unlink(missing_ok=True)
+          jobs_db.unlink(missing_ok=True)
+
+          ic = sqlite3.connect(str(idx_db))
+          ic.executescript(idx_sql)
+          ic.close()
+          jc = sqlite3.connect(str(jobs_db))
+          jc.executescript(jobs_sql)
+          jc.close()
+
+          ro_i = sqlite3.connect(f'file:{idx_db.as_posix()}?mode=ro', uri=True)
+          assert ro_i.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+          assert ro_i.execute('SELECT MAX(version) FROM schema_version').fetchone()[0] == 10
+          pre_cols = {r[1] for r in ro_i.execute('PRAGMA table_info(videos)').fetchall()}
+          assert pre_cols.isdisjoint({'fps', 'codec', 'coverage_json', 'index_generation'}), f'unexpected v11+ cols in v1.5.14 fixture: {pre_cols}'
+          assert ro_i.execute("SELECT COUNT(*) FROM videos WHERE id='sentinel_vid'").fetchone()[0] == 1
+          ro_i.close()
+
+          ro_j = sqlite3.connect(f'file:{jobs_db.as_posix()}?mode=ro', uri=True)
+          assert ro_j.execute('SELECT MAX(version) FROM schema_version').fetchone()[0] == 1
+          assert ro_j.execute("SELECT state FROM jobs WHERE job_id='job-live-q'").fetchone()[0] == 'queued'
+          ro_j.close()
+          '@ | uv run --no-project python -
+          if ($LASTEXITCODE -ne 0) { throw "Failed seeding authentic legacy v1.5.14 SQLite databases" }
 
           $claudeSkillDir = "$env:USERPROFILE\.claude\skills\watch-video-cli"
           New-Item -ItemType Directory -Force -Path $claudeSkillDir | Out-Null
@@ -185,19 +198,50 @@ jobs:
 
           $env:PYTHONUTF8 = "1"
           $env:WS_APP_EXE = $appExe
-          uv run python -c @'
+          @'
           import json, os, sqlite3, subprocess
           from pathlib import Path
-          db = Path(os.environ['USERPROFILE']) / '.watch-skill' / 'index.db'
+
+          exe = os.environ['WS_APP_EXE']
+          data_dir = Path(os.environ['USERPROFILE']) / '.watch-skill'
+          list_out = json.loads(subprocess.check_output([exe, 'list', '--json'], text=True))
+          items = list_out.get('data', {}).get('items', [])
+          assert any(v.get('id') == 'sentinel_vid' for v in items), f'list --json lost sentinel_vid: {list_out}'
+
+          info_out = json.loads(subprocess.check_output([exe, 'info', 'sentinel_vid', '--json'], text=True))
+          assert info_out.get('ok') is True, f'info sentinel_vid failed: {info_out}'
+          assert (info_out.get('data') or {}).get('video', {}).get('title') == 'Legacy Sentinel Video', f'title lost: {info_out}'
+
+          tl_out = json.loads(subprocess.check_output([exe, 'timeline', 'sentinel_vid', '--json'], text=True))
+          assert tl_out.get('ok') is True, f'timeline sentinel_vid failed: {tl_out}'
+          assert 'LEGACY HUD V1514' in json.dumps(tl_out), f'OCR legacy evidence lost: {tl_out}'
+
+          jobs_out = json.loads(subprocess.check_output([exe, 'jobs', 'list'], text=True))
+          by_jid = {j['job_id']: j for j in jobs_out}
+          assert by_jid['job-live-q']['state'] == 'failed', f'finalize_live job not settled: {by_jid}'
+          assert by_jid['job-watch-ok']['state'] == 'queued', f'queued watch job altered: {by_jid}'
+
+          db = data_dir / 'index.db'
           ro = sqlite3.connect(f'file:{db.as_posix()}?mode=ro', uri=True)
           assert ro.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+          assert ro.execute('SELECT MAX(version) FROM schema_version').fetchone()[0] == 13
+          post_cols = {r[1] for r in ro.execute('PRAGMA table_info(videos)').fetchall()}
+          assert {'fps', 'codec', 'coverage_json', 'index_generation'}.issubset(post_cols), f'missing migrated cols: {post_cols}'
+          triggers = {r[0] for r in ro.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()}
+          assert {'trg_videos_au_gen', 'trg_segments_ai_gen', 'trg_scenes_ai_gen'}.issubset(triggers), f'missing triggers: {triggers}'
           assert ro.execute("SELECT title FROM videos WHERE id='sentinel_vid'").fetchone()[0] == 'Legacy Sentinel Video'
+          assert ro.execute("SELECT COUNT(*) FROM segments WHERE video_id='sentinel_vid'").fetchone()[0] == 1
+          assert ro.execute("SELECT COUNT(*) FROM ocr_blocks WHERE video_id='sentinel_vid'").fetchone()[0] == 1
+          assert ro.execute("SELECT COUNT(*) FROM notes WHERE video_id='sentinel_vid'").fetchone()[0] == 1
           ro.close()
-          out = json.loads(subprocess.check_output([os.environ['WS_APP_EXE'], 'list', '--json'], text=True))
-          items = out.get('data', {}).get('items', [])
-          assert any(v.get('id') == 'sentinel_vid' for v in items), f'list --json lost sentinel_vid: {out}'
-          '@
-          if ($LASTEXITCODE -ne 0) { throw "Post-upgrade SQLite integrity or list --json verification failed" }
+
+          jdb = data_dir / 'jobs.db'
+          roj = sqlite3.connect(f'file:{jdb.as_posix()}?mode=ro', uri=True)
+          assert roj.execute('SELECT MAX(version) FROM schema_version').fetchone()[0] == 2
+          assert roj.execute("SELECT state, error_json FROM jobs WHERE job_id='job-live-q'").fetchone()[0] == 'failed'
+          roj.close()
+          '@ | uv run --no-project python -
+          if ($LASTEXITCODE -ne 0) { throw "Post-upgrade legacy v1.5.14 migration or data preservation verification failed" }
 
           Start-Process -FilePath "./dist/watch-skill-uninstaller.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES" -Wait
 
@@ -212,15 +256,19 @@ jobs:
           if ((Get-Content "$userDataDir\.env" -Raw) -ne "WATCHSKILL_TEST_SENTINEL=keep_on_upgrade`n") { throw "User .env was altered/deleted on uninstall" }
           if ((Get-Content "$sentinelFrames\f0.jpg" -Raw) -ne "frame-sentinel-jpg") { throw "User frames were altered/deleted on uninstall" }
           if ((Get-Content (Join-Path $claudeSkillDir "SKILL.md") -Raw) -ne "user sentinel unmanaged skill content") { throw "Unmanaged Claude skill content altered on uninstall" }
-          uv run python -c @"
+          @'
           import os, sqlite3
           from pathlib import Path
-          db = Path(os.environ['USERPROFILE']) / '.watch-skill' / 'index.db'
-          ro = sqlite3.connect(f'file:{db.as_posix()}?mode=ro', uri=True)
+          data_dir = Path(os.environ['USERPROFILE']) / '.watch-skill'
+          ro = sqlite3.connect(f'file:{(data_dir / "index.db").as_posix()}?mode=ro', uri=True)
           assert ro.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+          assert ro.execute('SELECT MAX(version) FROM schema_version').fetchone()[0] == 13
           assert ro.execute("SELECT title FROM videos WHERE id='sentinel_vid'").fetchone()[0] == 'Legacy Sentinel Video'
           ro.close()
-          "@
+          roj = sqlite3.connect(f'file:{(data_dir / "jobs.db").as_posix()}?mode=ro', uri=True)
+          assert roj.execute('SELECT MAX(version) FROM schema_version').fetchone()[0] == 2
+          roj.close()
+          '@ | uv run --no-project python -
           if ($LASTEXITCODE -ne 0) { throw "Post-uninstall SQLite integrity check failed" }
 
           Remove-Item -Recurse -Force $claudeSkillDir
@@ -249,6 +297,8 @@ jobs:
             dist/watch-skill-installer.exe
             dist/watch-skill-uninstaller.exe
             dist/SHA256SUMS.txt
+            dist/frozen-e2e-build.json
+            dist/frozen-e2e-installed.json
 
       - name: Release to GitHub (on tags)
         if: startsWith(github.ref, 'refs/tags/core-v')
