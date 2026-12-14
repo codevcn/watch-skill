@@ -210,7 +210,7 @@ jobs:
 
           info_out = json.loads(subprocess.check_output([exe, 'info', 'sentinel_vid', '--json'], text=True))
           assert info_out.get('ok') is True, f'info sentinel_vid failed: {info_out}'
-          assert (info_out.get('data') or {}).get('video', {}).get('title') == 'Legacy Sentinel Video', f'title lost: {info_out}'
+          assert (info_out.get('data') or {}).get('title') == 'Legacy Sentinel Video', f'title lost: {info_out}'
 
           tl_out = json.loads(subprocess.check_output([exe, 'timeline', 'sentinel_vid', '--json'], text=True))
           assert tl_out.get('ok') is True, f'timeline sentinel_vid failed: {tl_out}'

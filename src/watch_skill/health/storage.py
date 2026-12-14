@@ -281,6 +281,8 @@ def safe_dir_bytes_checked(path: Path) -> tuple[int, bool, list[str]]:
     if path.is_file():
         try:
             return os.lstat(path).st_size, False, errors
+        except FileNotFoundError:
+            return 0, False, errors
         except OSError as exc:
             errors.append(f"{path}: {exc}")
             return 0, True, errors
@@ -302,9 +304,13 @@ def safe_dir_bytes_checked(path: Path) -> tuple[int, bool, list[str]]:
                             stack.append(entry_path)
                         elif entry.is_file(follow_symlinks=False):
                             total += entry.stat(follow_symlinks=False).st_size
+                    except FileNotFoundError:
+                        continue
                     except OSError as exc:
                         incomplete = True
                         errors.append(f"{entry_path}: {exc}")
+        except FileNotFoundError:
+            continue
         except OSError as exc:
             incomplete = True
             errors.append(f"{cur}: {exc}")
@@ -840,16 +846,21 @@ def collect_storage_inventory(*, include_reservations: bool = True) -> StorageIn
                             sz = entry.stat(follow_symlinks=False).st_size
                         else:
                             sz = 0
+                    except FileNotFoundError:
+                        continue
                     except OSError as exc:
                         sz = 0
                         incomplete = True
                         errors.append(f"{ep}: {exc}")
 
-                    if name in {"index.db", "index.db-wal", "index.db-shm"}:
+                    if name in {"index.db", "index.db-wal", "index.db-shm", "index.db-journal"}:
                         cats["index_db"] += sz
-                    elif name in {"jobs.db", "jobs.db-wal", "jobs.db-shm"}:
+                    elif name in {"jobs.db", "jobs.db-wal", "jobs.db-shm", "jobs.db-journal"}:
                         cats["jobs_db"] += sz
-                    elif name in {"lessons.db", "lessons.db-wal", "lessons.db-shm"} or name == "lessons":
+                    elif (
+                        name in {"lessons.db", "lessons.db-wal", "lessons.db-shm", "lessons.db-journal"}
+                        or name == "lessons"
+                    ):
                         cats["lessons_db"] += sz
                     elif name == "frames":
                         cats["frames"] += sz

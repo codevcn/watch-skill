@@ -2137,4 +2137,82 @@ def test_r5_fail_closed_read_lease_extension_and_reindex_consistency(
     assert (data_dir / "frames" / vid / "frame_old.jpg").is_file()
 
 
+def test_r5_inventory_ignores_vanished_ephemeral_entries_while_failing_closed_on_permission_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Transient FileNotFoundError (e.g. concurrent SQLite index.db-journal vanish during os.scandir)
+    must not abort inventory with storage.quota_exceeded, whereas PermissionError still fails closed."""
+    data_dir = tmp_path / "r5_enoent_data"
+    data_dir.mkdir()
+    monkeypatch.setenv("WATCHSKILL_DATA_DIR", str(data_dir))
+    config.reset_settings()
+    (data_dir / "stable.bin").write_bytes(b"S" * 128)
+    sub = data_dir / "frames" / "v1"
+    sub.mkdir(parents=True)
+    (sub / "f0.jpg").write_bytes(b"F" * 64)
+
+    class _VanishingEntry:
+        def __init__(self, path: Path, mode: str) -> None:
+            self.name = path.name
+            self.path = str(path)
+            self._mode = mode
+
+        def is_dir(self, *, follow_symlinks: bool = False) -> bool:
+            if self._mode == "enoent_stat":
+                raise FileNotFoundError(self.path)
+            if self._mode == "perm":
+                raise PermissionError(self.path)
+            return False
+
+        def is_file(self, *, follow_symlinks: bool = False) -> bool:
+            return False
+
+        def stat(self, *, follow_symlinks: bool = False):
+            raise FileNotFoundError(self.path)
+
+    real_scandir = os.scandir
+
+    class _ScandirWithExtra:
+        def __init__(self, real_it, extras):
+            self._real_it = real_it
+            self._extras = extras
+
+        def __enter__(self):
+            real_entries = list(self._real_it.__enter__())
+            return iter([*real_entries, *self._extras])
+
+        def __exit__(self, *args):
+            return self._real_it.__exit__(*args)
+
+    def _scandir_vanish(path):
+        it = real_scandir(path)
+        p = Path(path)
+        if p == data_dir:
+            return _ScandirWithExtra(it, [_VanishingEntry(data_dir / "index.db-journal", "enoent_stat")])
+        if p == sub:
+            return _ScandirWithExtra(it, [_VanishingEntry(sub / ".tmp_frame", "enoent_stat")])
+        return it
+
+    monkeypatch.setattr(os, "scandir", _scandir_vanish)
+    total_sub, sub_inc, sub_errs = storage.safe_dir_bytes_checked(sub)
+    assert sub_inc is False and sub_errs == [] and total_sub == 64
+
+    inv = storage.collect_storage_inventory(include_reservations=False)
+    assert inv.incomplete is False and inv.inventory_errors == []
+    assert inv.total_bytes >= 192
+
+    # PermissionError MUST still mark inventory incomplete (fail-closed).
+    def _scandir_perm(path):
+        it = real_scandir(path)
+        if Path(path) == data_dir:
+            return _ScandirWithExtra(it, [_VanishingEntry(data_dir / "locked_file", "perm")])
+        return it
+
+    monkeypatch.setattr(os, "scandir", _scandir_perm)
+    inv_perm = storage.collect_storage_inventory(include_reservations=False)
+    assert inv_perm.incomplete is True
+    assert any("locked_file" in e for e in inv_perm.inventory_errors)
+
+
+
 
