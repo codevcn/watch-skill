@@ -4,7 +4,7 @@
 #endif
 
 [Setup]
-AppId={{B1884C62-97DE-4B22-8302-3D79DC7BD6F2}}
+AppId={{B1884C62-97DE-4B22-8302-3D79DC7BD6F2}
 AppName=Watch Skill
 AppVersion={#MyAppVersion}
 AppPublisher=CodeVCN

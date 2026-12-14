@@ -263,3 +263,16 @@ def test_r5_packaging_windows_uses_v1514_legacy_schema_and_frozen_semantic_asser
     assert "fts_overlap == 0" in e2e_text
     assert "search_semantic" in e2e_text
     assert "semantic_hits_count" in e2e_text
+
+
+def test_r5_inno_appid_escaping_and_ci_pytest_summary_contract() -> None:
+    """Prevent double-brace Inno AppId key mismatch (...}}_is1) and `-qq` summary suppression in CI."""
+    inst_iss = (REPO / "packaging" / "windows" / "watch-skill-installer.iss").read_text(encoding="utf-8")
+    uninst_iss = (REPO / "packaging" / "windows" / "watch-skill-uninstaller.iss").read_text(encoding="utf-8")
+    ci_wf = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+    assert "AppId={{B1884C62-97DE-4B22-8302-3D79DC7BD6F2}" in inst_iss
+    assert "AppId={{B1884C62-97DE-4B22-8302-3D79DC7BD6F2}}" not in inst_iss
+    assert "AppId={{B1884C62-97DE-4B22-8302-3D79DC7BD6F2}-uninstaller" in uninst_iss
+    assert "AppId={{B1884C62-97DE-4B22-8302-3D79DC7BD6F2}}-uninstaller" not in uninst_iss
+    assert "uv run pytest -q " not in ci_wf, "passing -q alongside pyproject.toml addopts=-q becomes -qq and hides the summary banner"

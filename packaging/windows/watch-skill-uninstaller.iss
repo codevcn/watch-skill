@@ -4,7 +4,7 @@
 #endif
 
 [Setup]
-AppId={{B1884C62-97DE-4B22-8302-3D79DC7BD6F2}}-uninstaller
+AppId={{B1884C62-97DE-4B22-8302-3D79DC7BD6F2}-uninstaller
 AppName=Watch Skill Uninstaller
 AppVersion={#MyAppVersion}
 AppPublisher=CodeVCN

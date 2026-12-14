@@ -95,7 +95,9 @@ jobs:
       - name: Run the offline suite
         run: |
           set -eo pipefail
-          uv run pytest -q -m "not network" --timeout 300 -rs | tee pytest-report.txt
+          # Do not pass a second `-q` (pyproject.toml sets `addopts = "-q"`); `-qq`
+          # suppresses the summary banner required by scripts/check_skips.py.
+          uv run pytest -m "not network" --timeout 300 -rs | tee pytest-report.txt
         shell: bash
         env:
           # keep CI hermetic: no live vision backends, no cloud keys
